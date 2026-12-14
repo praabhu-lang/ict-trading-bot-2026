@@ -19,7 +19,9 @@ upsert ict-engine-open "30,45 9 * * 1-5"    ai-trading-engine
 upsert ict-engine-day  "*/15 10-15 * * 1-5" ai-trading-engine
 upsert ict-gex-archive "0 18 * * 1-5"       ai-trading-gexarchive
 upsert ict-nightly     "15 18 * * 1-5"      ai-trading-nightly
-upsert ict-biotech-scan   "0,30 7 * * 1-5"  ai-trading-biotech   # paper: pre-market gap scan 07:00, 07:30
-upsert ict-biotech-scan8  "0 8 * * 1-5"     ai-trading-biotech   # ... and 08:00
-upsert ict-biotech-settle "30 16 * * 1-5"   ai-trading-biotech   # paper: settle on the regular-session bar
+# Biotech gap scanner (paper): schedules removed 2026-12-14 (0/3, -$1,057 since Jun 4; bio_paper off). The job
+# ai-trading-biotech is still deployed. To bring it back:
+#   upsert ict-biotech-scan   "0,30 7 * * 1-5"  ai-trading-biotech   # pre-market gap scan 07:00, 07:30
+#   upsert ict-biotech-scan8  "0 8 * * 1-5"     ai-trading-biotech   # ... and 08:00
+#   upsert ict-biotech-settle "30 16 * * 1-5"   ai-trading-biotech   # settle on the regular-session bar
 
