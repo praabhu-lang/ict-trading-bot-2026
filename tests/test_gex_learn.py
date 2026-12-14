@@ -213,6 +213,7 @@ def test_gex_broker_sends_only_the_confirmed_spy_qqq_put_slice_and_exits_on_the_
     assert gp.broker_filter(idea, p, at(11, 0), "").startswith("outside")
     assert "paper only" in gp.broker_filter(gp.replace(idea, ticker="NVDA"), p, at(12, 0), "")
     assert "paper only" in gp.broker_filter(gp.replace(idea, setup="Put-wall bounce (positive gamma)"), p, at(12, 0), "")
+    assert "paper only" in gp.broker_filter(gp.replace(idea, setup="Momentum below flip (negative gamma)"), p, at(12, 0), "")
     assert "1DTE" in gp.broker_filter(idea, gp.replace(p, trade_expiry=TODAY + timedelta(days=1), trade_dte=1),
                                       at(12, 0), "")
     assert gp.broker_filter(idea, p, at(12, 0), "x").startswith("not confirmed")
