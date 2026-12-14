@@ -100,8 +100,8 @@ STRICT_CALL = "Gamma-flip reclaim, confirmed"
 CLASSIC_FLIP = ("Rejected at gamma flip (negative gamma)", "Gamma-flip reclaim")
 CONFIRM_SETUPS = CLASSIC_FLIP + ("Momentum below flip (negative gamma)", "Momentum, negative gamma (no flip in range)",
                                  STRICT_PUT, STRICT_CALL)
-# "Momentum below flip" removed 2026-12-14: negative in every paper book since Jun 4.
-BROKER_SETUPS = ("Call-wall fade (positive gamma)", "Rejected at gamma flip (negative gamma)", STRICT_PUT)
+BROKER_SETUPS = ("Call-wall fade (positive gamma)", "Rejected at gamma flip (negative gamma)",
+                 "Momentum below flip (negative gamma)", STRICT_PUT)
 EXPIRY_MODES = {"auto": "Auto (0DTE levels all day; the contract is 1DTE after 2 pm ET)", "0dte": "0DTE", "1dte": "1DTE"}
 WEIGHTS = {"oi": "Open interest (yesterday's positioning)", "volume": "Today's volume (intraday flow)"}
 
