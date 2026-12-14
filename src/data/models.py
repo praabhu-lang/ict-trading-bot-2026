@@ -47,6 +47,7 @@ class OptionChain:
     underlying: str
     spot: float
     options: list[OptionQuote] = field(default_factory=list)
+    source: str = "schwab"    # "alpaca" when the Schwab login had lapsed (see MarketData.chain)
 
     def for_expiry(self, d: date) -> list[OptionQuote]:
         return [o for o in self.options if o.expiry == d]

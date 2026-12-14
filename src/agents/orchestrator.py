@@ -126,6 +126,8 @@ class TradingEngine:
         if is_trading_day(now.date()) and now >= flatten_time(now, self.s) and not self.status["open_trades"]:
             self.daily_summary(now)
         self.status["data_health"] = self.market.health
+        if self.market.health.get("chains:fallback"):
+            self._fallback_alert(now)
         self.ledger.set_kv("engine_status", self.status)
         return self.status
 
@@ -1105,11 +1107,12 @@ class TradingEngine:
         if g is not None:
             return g, "gexbot"
         try:
-            p = gp.profile(self.market.chain(ticker, now.date(), max_dte=gp.CHAIN_DAYS), now, "auto")
+            chain = self.market.chain(ticker, now.date(), max_dte=gp.CHAIN_DAYS)
+            p = gp.profile(chain, now, "auto")
         except Exception as exc:  # noqa: BLE001 - unknown zero gamma: the filter skips the signal
-            log.warning("Schwab zero-gamma for %s failed: %s", ticker, exc)
+            log.warning("Zero-gamma chain for %s failed: %s", ticker, exc)
             return None, ""
-        return (p.gex, "schwab") if p is not None else (None, "")
+        return (p.gex, getattr(chain, "source", "schwab")) if p is not None else (None, "")
 
     def _qf_confirm(self, sig: dict, bars, books: dict, now: datetime) -> None:
         ok = qf.confirmed(bars, sig["bar"])
@@ -1373,6 +1376,7 @@ class TradingEngine:
             extra = self._vix_tags()
             for ticker, r in results:
                 idea, strict, p = r["idea"], r.get("strict"), r["profile"]
+                tags = {**extra, "data_src": getattr(r.get("chain"), "source", "schwab")}
                 today_bars = (r.get("mtf") or {}).get("today")
                 levels.append({"trade_date": today, "ticker": ticker, "ts": now.isoformat(timespec="seconds"),
                                "expiry": p.expiry.isoformat(), "weight": p.weight, "spot": p.spot,
@@ -1386,11 +1390,11 @@ class TradingEngine:
                     why = gp.confirm(x, p, today_bars, now, regimes) if c_mode != "off" and x.status == "ACTIVE" else ""
                     if why and c_mode == "enforce":
                         continue
-                    self._gex_open(x, p, now, keep, gates, "gex_idea", {**extra, "confirm": why})
+                    self._gex_open(x, p, now, keep, gates, "gex_idea", {**tags, "confirm": why})
                     if c_mode == "shadow" and not why and x.setup in gp.CONFIRM_SETUPS:
-                        self._gex_open(x, p, now, c_keep, gates, "gex_confirm", extra)
+                        self._gex_open(x, p, now, c_keep, gates, "gex_confirm", tags)
                 if strict is not None and mode == "shadow":
-                    self._gex_open(strict, p, now, s_keep, gates, "gex_strict", extra)
+                    self._gex_open(strict, p, now, s_keep, gates, "gex_strict", tags)
                 if self.s.gex_broker:
                     for x in main + ([strict] if strict is not None and mode == "shadow" else []):
                         if not gp.broker_filter(x, p, now, gp.confirm(x, p, today_bars, now, regimes)):
@@ -1843,6 +1847,19 @@ class TradingEngine:
 
         facts = _recap_facts(closed, total, month, sigs, plan, vrz, gex)
         return llm.write(RECAP_PROMPT.format(facts=json.dumps(facts, default=str)), "day recap")
+
+    def _fallback_alert(self, now: datetime) -> None:
+        """Once a day: Schwab chains failed, so option chains came from Alpaca (stocks / ETFs; no SPX / XSP)."""
+        why = self.market.health.get("chains:schwab", "")
+        self.status.setdefault("gates", []).append("Option chains from Alpaca (Schwab login lapsed) - no SPX / XSP")
+        self.notifier.send(
+            "⚠️ Schwab down - option chains from Alpaca",
+            "<p>The Schwab option chains failed, so GEX levels, GEX ideas and the QQQ fade are using Alpaca's option "
+            "data instead. SPX / XSP have no fallback (Alpaca has no index options) until Schwab is back.</p>"
+            "<p>Re-authorize from the dashboard → Settings → Schwab connection.</p>"
+            f"<pre>{html.escape(why[:500])}</pre>",
+            dedupe_key=f"chain_fallback:{now.date().isoformat()}",
+        )
 
     def _data_outage(self, now: datetime) -> None:
         detail = "; ".join(f"{k}: {v}" for k, v in self.market.health.items() if "error" in str(v) or k.startswith("scan:"))

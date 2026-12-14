@@ -1,7 +1,8 @@
 """Market data facade used by the live engine.
 
 Bars: Schwab price history first, Alpaca (IEX feed) as fallback.
-Option chains / greeks / open interest: Schwab only (needed for GEX).
+Option chains / greeks / open interest: Schwab first; when the Schwab login has lapsed, Alpaca's option snapshots
+(stocks and ETFs only - no SPX / XSP index options there). Chains from the fallback have chain.source = "alpaca".
 Any failure raises MarketDataUnavailable so the engine blocks new entries (fails closed).
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ import pandas as pd
 from ..core.clock import ET, market_close_dt, market_open_dt, previous_trading_day
 from ..core.settings import DATA_SYMBOL, GEX_PROXY, OPTIONS_ONLY, VOLUME_PROXY, env
 from ..strategy.gex import GexResult
+from .alpaca_options import AlpacaOptionChains
 from .models import MarketDataUnavailable, OptionChain, to_schwab_symbol
 from .schwab import SchwabClient
 
@@ -82,10 +84,12 @@ class AlpacaBars:
 
 
 class MarketData:
-    def __init__(self, schwab: SchwabClient | None, alpaca: AlpacaBars | None = None, gexbot=None):
+    def __init__(self, schwab: SchwabClient | None, alpaca: AlpacaBars | None = None, gexbot=None,
+                 alpaca_options: AlpacaOptionChains | None = None):
         self.schwab = schwab
         self.alpaca = alpaca
         self.gexbot = gexbot
+        self.alpaca_options = alpaca_options
         self._cache: dict[tuple, tuple[float, object]] = {}
         self.health: dict[str, str] = {}
 
@@ -94,12 +98,14 @@ class MarketData:
         from .gexbot import GexbotClient
         from .schwab import SchwabTokenStore
 
-        alpaca = None
+        alpaca = alpaca_options = None
         key, secret = env("APCA_API_KEY_ID"), env("APCA_API_SECRET_KEY")
         if key and secret:
             alpaca = AlpacaBars(key, secret, env("ALPACA_DATA_FEED", "iex"))
+            alpaca_options = AlpacaOptionChains(key, secret, env("ALPACA_OPTIONS_FEED", "indicative"))
         gexbot = GexbotClient()
-        return cls(SchwabClient(SchwabTokenStore(store)), alpaca, gexbot if gexbot.configured else None)
+        return cls(SchwabClient(SchwabTokenStore(store)), alpaca, gexbot if gexbot.configured else None,
+                   alpaca_options)
 
     def _cached(self, key: tuple, ttl: float, fn):
         hit = self._cache.get(key)
@@ -180,22 +186,41 @@ class MarketData:
         return fetch()
 
     def chain(self, symbol: str, today: date, max_dte: int = 7) -> OptionChain:
-        if self.schwab is None:
-            raise MarketDataUnavailable("Schwab client not configured")
-
+        """Schwab chain; if Schwab fails (login lapsed, outage), the Alpaca chain for stocks / ETFs."""
         def fetch():
-            try:
-                chain = self.schwab.option_chain(DATA_SYMBOL.get(symbol, symbol), today, today + timedelta(days=max_dte))
-                chain.underlying = symbol
-                for o in chain.options:
-                    o.underlying = symbol
-                self.health["chains:schwab"] = "ok"
-                return chain
-            except MarketDataUnavailable as exc:
-                self.health["chains:schwab"] = f"error: {exc}"[:200]
-                raise
+            schwab_error = "Schwab client not configured"
+            if self.schwab is not None:
+                try:
+                    chain = self.schwab.option_chain(DATA_SYMBOL.get(symbol, symbol), today,
+                                                     today + timedelta(days=max_dte))
+                    chain.underlying = symbol
+                    for o in chain.options:
+                        o.underlying = symbol
+                    self.health["chains:schwab"] = "ok"
+                    self.health.pop("chains:fallback", None)
+                    return chain
+                except MarketDataUnavailable as exc:
+                    schwab_error = str(exc)
+                    self.health["chains:schwab"] = f"error: {exc}"[:200]
+            return self._fallback_chain(symbol, today, max_dte, schwab_error)
 
         return self._cached(("chain", symbol, today, max_dte), 60, fetch)
+
+    def _fallback_chain(self, symbol: str, today: date, max_dte: int, schwab_error: str) -> OptionChain:
+        if symbol in OPTIONS_ONLY or symbol in DATA_SYMBOL:
+            raise MarketDataUnavailable(f"{schwab_error} (no fallback for index options like {symbol})")
+        if self.alpaca_options is None or self.alpaca is None:
+            raise MarketDataUnavailable(schwab_error)
+        try:
+            spot = (self.alpaca.latest([symbol]).get(symbol) or (0.0, None))[0]
+            chain = self.alpaca_options.option_chain(symbol, today, today + timedelta(days=max_dte), spot)
+        except Exception as exc:  # noqa: BLE001 - both sources down: fail closed with both reasons
+            self.health["chains:alpaca"] = f"error: {exc}"[:200]
+            raise MarketDataUnavailable(f"{schwab_error}; Alpaca fallback: {exc}") from exc
+        chain.source = "alpaca"
+        self.health["chains:alpaca"] = "ok"
+        self.health["chains:fallback"] = "alpaca"
+        return chain
 
     def live_prices(self, symbols: list[str]) -> dict[str, dict]:
         """{symbol: {price, source, ts}} from one Schwab quotes call; symbols Schwab misses fall back to Alpaca's

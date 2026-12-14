@@ -37,8 +37,9 @@ def run_premarket(s: Settings, ledger: Ledger, market: MarketData, news: NewsAge
         market.schwab._token()  # noqa: SLF001 - explicit health probe
     except MarketDataUnavailable as exc:
         token_ok = False
-        sections.append(f'<p style="color:#c53030"><b>Schwab login expired - the bot cannot trade today until you '
-                        f're-authorize</b> (Dashboard → Settings → Schwab connection).<br>{html.escape(str(exc))}</p>')
+        sections.append(f'<p style="color:#c53030"><b>Schwab login expired - option chains come from Alpaca today '
+                        f'(stocks / ETFs only, no SPX / XSP) until you re-authorize</b> '
+                        f'(Dashboard → Settings → Schwab connection).<br>{html.escape(str(exc))}</p>')
     if token_ok and days_left is not None and days_left < 1.5:
         sections.append(f'<p style="color:#c05621"><b>Schwab login expires in {days_left:.1f} days.</b> '
                         f'Re-authorize from the dashboard before it lapses.</p>')
@@ -78,12 +79,11 @@ def run_premarket(s: Settings, ledger: Ledger, market: MarketData, news: NewsAge
         last = float((quotes.get(ticker) or {}).get("lastPrice") or prior_close)
         gap = (last / prior_close - 1) * 100
         gex = None
-        if token_ok:
-            try:
-                chain = market.chain(ticker, d, max_dte=7)
-                gex = compute_gex(chain.options, chain.spot, now)
-            except MarketDataUnavailable as exc:
-                log.warning("Premarket chain failed for %s: %s", ticker, exc)
+        try:   # without Schwab, MarketData.chain falls back to Alpaca (stocks / ETFs)
+            chain = market.chain(ticker, d, max_dte=7)
+            gex = compute_gex(chain.options, chain.spot, now)
+        except MarketDataUnavailable as exc:
+            log.warning("Premarket chain failed for %s: %s", ticker, exc)
         rows.append({
             "Ticker": ticker, "Last": last, "Gap %": round(gap, 2),
             "Supply VRZ": f"{supply.low:.2f}-{supply.high:.2f}" if supply else "",
