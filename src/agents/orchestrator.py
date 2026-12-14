@@ -739,7 +739,8 @@ class TradingEngine:
             bid, ask = self._option_bid_ask(contract.symbol)
             if bid > 0 and ask > 0:
                 contract.bid, contract.ask = bid, ask
-        qty = fc.contracts_for(equity, contract.ask, premium_pct) if contract else 0
+        premium_pct = min(premium_pct, s.fc_max_trade_pct)   # hard cap: one trade never risks more than this
+        qty = fc.contracts_for(equity, contract.ask, premium_pct, s.fc_max_trade_pct) if contract else 0
         comps = {"or_high": setup.or_high, "or_low": setup.or_low, "range": round(setup.range, 2), "plan": label,
                  "premium_pct": round(premium_pct, 4)}
         reserve_note = ""
@@ -755,7 +756,7 @@ class TradingEngine:
                 qty = fit
         if not contract or qty < 1:
             why = ("no contract near the target delta" if not contract else reserve_note
-                   or f"1 contract ({contract.ask * 100:,.0f}) > 20% of equity")
+                   or f"1 contract ({contract.ask * 100:,.0f}) > {s.fc_max_trade_pct:.0%} of equity (fc_max_trade_pct)")
             self.ledger.record_signal(d, setup.ticker, setup.direction, 100, setup.entry_ref, 0, target, comps, "BLOCKED", why)
             self._fc_today(d, decision="NO TRADE", reason=why)
             return False

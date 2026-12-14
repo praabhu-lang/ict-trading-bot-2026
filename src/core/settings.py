@@ -153,7 +153,11 @@ class Settings:
     fc_prem_spy_gap: float = 0.05
     fc_prem_nogap: float = 0.05
     fc_defensive_pct: float = 0.02       # defensive profile: fixed premium %, not scaled
-    fc_size_scale: float = 2.0           # phase 1 ($10k -> $50k): 2x the grades = 10-14% premium per trade
+    # Phase 1 ($10k -> $50k). Was 2.0 (10-14% premium per trade); cut 2026-12-14 after live 1/8, -$1,092 and
+    # -$1,422 single losses: 0.4x the grades = 2-2.8% premium per trade.
+    fc_size_scale: float = 0.4
+    fc_max_trade_pct: float = 0.03       # hard cap on one trade's premium (its max loss), share of trading equity;
+                                         # a trade where even 1 contract costs more is skipped
     fc_phase2_equity: float = 50_000.0   # once trading equity first reaches this ...
     fc_phase2_scale: float = 0.5         # ... size is cut to this x the phase-1 size (5-7%)
     fc_floor_equity: float = 5_000.0     # phase 1 hard floor: no new trades below it
@@ -284,6 +288,7 @@ class Settings:
         "trail_activate_pct": (0.05, 5.0),
         "trail_giveback_pct": (0.02, 1.0),
         "fc_premium_pct": (0.005, 0.20),
+        "fc_max_trade_pct": (0.005, 0.20),
         "gex_risk_per_idea": (10.0, 5_000.0),
         "debate_max_per_scan": (0, 10),
         "debate_capital": (0.0, 1_000_000.0),

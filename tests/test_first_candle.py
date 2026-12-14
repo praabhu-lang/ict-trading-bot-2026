@@ -105,6 +105,8 @@ def test_sizing_ten_percent_of_equity_min_one_contract():
     assert fc.contracts_for(10_000, 0.57, 0.10) == 17
     assert fc.contracts_for(10_000, 8.0, 0.05) == 1          # 1 contract ($800) > 5% but <= 20%
     assert fc.contracts_for(10_000, 25.0, 0.10) == 0         # one contract would be 25% of equity
+    assert fc.contracts_for(10_000, 4.0, 0.03, 0.03) == 0    # $400 > the 3% per-trade cap: skipped
+    assert fc.contracts_for(10_000, 1.0, 0.03, 0.03) == 3
 
 
 def test_exit_rules():
@@ -195,7 +197,7 @@ def test_entry_and_exit_are_priced_from_live_schwab_quotes(ledger):
     eng.run_cycle(scan=True)
     t = ledger.open_trades()[0]
     assert t["symbol"] == contract.symbol and 0.80 <= t["entry_price"] <= 0.84
-    assert t["qty"] == int(1000 // 84)                                   # sized on the live Schwab ask
+    assert t["qty"] == int(300 // 84)    # live Schwab ask; 10% asked, capped at fc_max_trade_pct 3% of $10k
     eng.clock = FixedClock(at(10, 5, 30))
     eng.market.option_quotes[contract.symbol] = (2.10, 2.14)
     eng.run_cycle(scan=False)

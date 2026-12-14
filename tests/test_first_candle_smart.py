@@ -45,10 +45,12 @@ def test_profile_monitor_c():
 
 def test_size_multiplier_phases_and_half_size():
     s = SM()
-    assert fc.size_multiplier([0.1] * 20, False, s)[0] == pytest.approx(2.0)
-    assert fc.size_multiplier([0.1] * 20, True, s)[0] == pytest.approx(1.0)
+    k = s.fc_size_scale                                                # 0.4 since 2026-12-14 (was 2.0)
+    assert k == pytest.approx(0.4)
+    assert fc.size_multiplier([0.1] * 20, False, s)[0] == pytest.approx(k)
+    assert fc.size_multiplier([0.1] * 20, True, s)[0] == pytest.approx(k * s.fc_phase2_scale)
     m, notes = fc.size_multiplier([0.3] * 10 + [-0.5] * 10, False, s)
-    assert m == pytest.approx(1.0) and any("half size" in n for n in notes)
+    assert m == pytest.approx(k / 2) and any("half size" in n for n in notes)
 
 
 def test_floors():
