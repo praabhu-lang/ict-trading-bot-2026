@@ -581,6 +581,14 @@ with tab_set:
                                "that pass the confirmation rules, 11:30-14:00 ET. Booked in the ledger and managed by "
                                "the bot: out when the underlying hits the idea's stop or target, else at the flatten "
                                "time. Its P&L counts in the options pool. Everything else stays paper-tracked.")
+        gex_broker_stocks = st.toggle(
+            f"GEX ideas: send single-stock 'Rejected at gamma flip' puts to the broker (1 contract, premium <= "
+            f"${settings.gex_broker_stock_max_premium:,.0f}, max {settings.gex_broker_stock_max_open} open / "
+            f"{settings.gex_broker_stock_max_per_day} a day, paper only)",
+            settings.gex_broker_stocks,
+            help="Paper result since Oct 19 2026: +12.2R over 43 ideas. Same rules as that paper book: the idea's own "
+                 "contract (nearest expiry, <= 7 days), 09:45-15:30 ET, out at the idea's stop / target on the stock "
+                 "or at the flatten time.")
         st.subheader("Strategy")
         strat = st.selectbox("Strategy", list(STRATEGIES), index=list(STRATEGIES).index(settings.strategy),
                              format_func=STRATEGIES.get)
@@ -697,7 +705,7 @@ with tab_set:
                 save_control({
                     "broker": broker_choice, "auto_trade": auto_trade, "universe": universe, "news_llm_mode": news_llm,
                     "gex_risk_per_idea": float(gex_risk), "gex_gate_mode": gex_gate, "gex_flip_rules": gex_flip,
-                    "gex_confirm_rules": gex_confirm, "gex_broker": bool(gex_broker), "debate_mode": debate_mode,
+                    "gex_confirm_rules": gex_confirm, "gex_broker": bool(gex_broker), "gex_broker_stocks": bool(gex_broker_stocks), "debate_mode": debate_mode,
                     "vol_debate_mode": vol_mode, "vol_capital": float(vol_cap),
                     "starting_capital": float(start_cap), "stock_capital": float(stock_cap),
                     "reserve_capital": float(reserve_cap),

@@ -225,6 +225,11 @@ class Settings:
     gex_confirm_rules: str = "shadow"    # off | shadow | enforce - 2 closes past the flip + SPY/QQQ/SPX agree (gex_plan)
     gex_broker: bool = False             # send gex_plan.broker_filter ideas to the (paper) broker, booked in the ledger
     gex_broker_qty: int = 1
+    # Single-stock "Rejected at gamma flip" puts to the (paper) broker (gex_plan.stock_broker_filter), 1 contract.
+    gex_broker_stocks: bool = True       # on 2026-12-14 at the user's request (+12.2R / 43 paper ideas)
+    gex_broker_stock_max_premium: float = 300.0   # 1 contract costing more is skipped (premium = the max loss)
+    gex_broker_stock_max_open: int = 3
+    gex_broker_stock_max_per_day: int = 4   # own limits: not counted in max_open_positions / max_trades_per_day
     # Setups no longer paper-tracked (2026-12-14 review, Jun 4-Dec 11): put-wall bounce -13.7R over 95, flip reclaim
     # -10.1R, momentum below flip negative. Paper books only: the gex_broker slice is unchanged.
     gex_paper_off: list[str] = field(default_factory=lambda: [
@@ -290,6 +295,9 @@ class Settings:
         "fc_premium_pct": (0.005, 0.20),
         "fc_max_trade_pct": (0.005, 0.20),
         "gex_risk_per_idea": (10.0, 5_000.0),
+        "gex_broker_stock_max_premium": (50.0, 2_000.0),
+        "gex_broker_stock_max_open": (0, 10),
+        "gex_broker_stock_max_per_day": (0, 20),
         "debate_max_per_scan": (0, 10),
         "debate_capital": (0.0, 1_000_000.0),
         "debate_risk_per_trade": (10.0, 5_000.0),

@@ -29,7 +29,7 @@ from ..core.settings import OPTIONS_ONLY, Settings
 from ..data.market import BAR_MINUTES, MarketData
 from ..data.models import MarketDataUnavailable
 from ..strategy import first_candle as fc
-from ..strategy.gex_plan import BROKER_TAG as GEX_TAG
+from ..strategy.gex_plan import BROKER_TAG as GEX_TAG, NOT_STOCKS
 from ..strategy import fomc_react as fr
 from ..strategy import last45 as l45
 from ..strategy import qqq_fade as qf
@@ -364,10 +364,10 @@ class TradingEngine:
         return Gate(not reasons, reasons)
 
     def _main_counts(self, d) -> tuple[int, int, float]:
-        """(trades today, open intraday positions, realized P&L today) without the stock debate slice, which has its
-        own sleeve and limits (vol_max_open / vol_max_per_day)."""
-        today = [t for t in self.ledger.trades_on(d) if not _is_vol(t)]
-        open_n = len([t for t in intraday(self.ledger.open_trades()) if not _is_vol(t)])
+        """(trades today, open intraday positions, realized P&L today) without the stock debate slice and the GEX
+        single-stock slice, which have their own limits (vol_max_open / vol_max_per_day, gex_broker_stock_*)."""
+        today = [t for t in self.ledger.trades_on(d) if not _is_vol(t) and not _is_gex_stock(t)]
+        open_n = len([t for t in intraday(self.ledger.open_trades()) if not _is_vol(t) and not _is_gex_stock(t)])
         pnl = sum(float(t.get("realized_pnl") or 0) for t in today if t["status"] == "CLOSED")
         return len(today), open_n, pnl
 
@@ -1402,6 +1402,11 @@ class TradingEngine:
                         if not gp.broker_filter(x, p, now, gp.confirm(x, p, today_bars, now, regimes)):
                             self._gex_broker_enter(x, now)
                             break
+                if self.s.gex_broker_stocks:
+                    for x in main:
+                        if not gp.stock_broker_filter(x, now):
+                            self._gex_broker_enter(x, now, stock=True)
+                            break
             self.ledger.record_gex_levels(levels)
             if self.s.debate_mode in ("paper", "broker"):
                 try:
@@ -1638,19 +1643,28 @@ class TradingEngine:
         )
         return "FILLED"
 
-    def _gex_broker_enter(self, idea, now: datetime) -> bool:
+    def _gex_broker_enter(self, idea, now: datetime, stock: bool = False) -> bool:
         """Buy a broker_filter idea's contract (settings.gex_broker_qty) and book it in the ledger (notes gex_idea|...)
-        so reconcile / manage_exits own it. Paper broker only, auto_trade on, one per ticker per day, reserve kept."""
+        so reconcile / manage_exits own it. Paper broker only, auto_trade on, one per ticker per day, reserve kept.
+        stock: the single-stock slice (stock_broker_filter): 1 contract, premium <= gex_broker_stock_max_premium,
+        at most gex_broker_stock_max_open open at once."""
         s, d = self.s, now.date()
         if not s.auto_trade or not self.broker.is_paper:
             return False
-        if any(t["underlying"] == idea.ticker and (t.get("notes") or "").startswith(GEX_TAG)
-               for t in self.ledger.open_trades()):
+        gex_open = [t for t in self.ledger.open_trades() if (t.get("notes") or "").startswith(GEX_TAG)]
+        if any(t["underlying"] == idea.ticker for t in gex_open):
+            return False
+        if stock and (sum(map(_is_gex_stock, gex_open)) >= s.gex_broker_stock_max_open
+                      or sum(map(_is_gex_stock, self.ledger.trades_on(d))) >= s.gex_broker_stock_max_per_day):
             return False
         if self.calendar.active_blackout(now):
             return False
         bid, ask = self._option_bid_ask(idea.contract)
-        qty = int(s.gex_broker_qty)
+        qty = 1 if stock else int(s.gex_broker_qty)
+        if stock and ask * 100 > s.gex_broker_stock_max_premium:
+            self.ledger.log("INFO", f"GEX stock broker skip {idea.contract}: 1 contract {ask * 100:,.0f} > "
+                                    f"{s.gex_broker_stock_max_premium:,.0f} (gex_broker_stock_max_premium)")
+            return False
         try:
             room = reserve_room(s, self.broker.account().equity, self.broker.positions())
         except Exception as exc:  # noqa: BLE001 - cannot verify the reserve: do not trade
@@ -2033,6 +2047,11 @@ Plain text, no markdown, no preamble.
 
 def _is_vol(t: dict) -> bool:
     return (t.get("notes") or "").startswith(VOL_TAG)
+
+
+def _is_gex_stock(t: dict) -> bool:
+    """A trade of the GEX single-stock broker slice (gex_plan.stock_broker_filter)."""
+    return (t.get("notes") or "").startswith(GEX_TAG) and t["underlying"] not in NOT_STOCKS
 
 
 def _vol_exit_by(t: dict) -> datetime | None:

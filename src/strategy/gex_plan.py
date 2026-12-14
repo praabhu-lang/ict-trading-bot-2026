@@ -634,6 +634,31 @@ def confirm(idea: Idea, p: Profile, today: pd.DataFrame | None, now: datetime, r
     return ""
 
 
+# Single-stock slice (settings.gex_broker_stocks), added 2026-12-14: "Rejected at gamma flip" on single stocks was the
+# strongest paper group since Oct 19 (+12.2R over 43 ideas, +0.28R each; strict variant +10R / 34). Same rules as the
+# paper book that produced that result: any time FIRST_IDEA-LAST_IDEA, the idea's own contract (nearest expiry, often a
+# weekly), no confirm rule (it needs SPY/QQQ/SPX agreement and the paper result did not use it).
+STOCK_BROKER_SETUPS = ("Rejected at gamma flip (negative gamma)",)
+STOCK_BROKER_MAX_DTE = 7
+NOT_STOCKS = BROKER_TICKERS + ("XSP", "SPX", "$SPX", "IWM", "DIA")
+
+
+def stock_broker_filter(idea: Idea, now: datetime) -> str:
+    """'' when a single-stock idea may go to the broker (STOCK_BROKER_SETUPS), else why not."""
+    t = now.astimezone(ET).time()
+    if idea.status != "ACTIVE" or not idea.contract:
+        return "not an ACTIVE idea with a contract"
+    if idea.ticker in NOT_STOCKS:
+        return f"{idea.ticker} is not a single stock"
+    if idea.side != "PUT" or idea.setup not in STOCK_BROKER_SETUPS:
+        return f"{idea.setup} is paper only for stocks"
+    if idea.dte is None or idea.dte > STOCK_BROKER_MAX_DTE:
+        return f"{idea.dte}DTE contract (stocks: <= {STOCK_BROKER_MAX_DTE})"
+    if not FIRST_IDEA <= t <= LAST_IDEA:
+        return f"outside {FIRST_IDEA:%H:%M}-{LAST_IDEA:%H:%M}"
+    return ""
+
+
 def broker_filter(idea: Idea, p: Profile, now: datetime, confirm_why: str) -> str:
     """'' when an idea may be sent to the broker (module docstring), else why not."""
     t = now.astimezone(ET).time()

@@ -341,3 +341,67 @@ def test_default_settings_skip_losing_setups_in_paper_books(ledger, monkeypatch)
     monkeypatch.setattr(gp, "analyse", lambda m, n, t, now: {"idea": idea, "profile": p} if t == "SPY" else {})
     engine.gex_ideas(at(10, 35), scan=True)
     assert ledger.get_kv("gex_ideas_open") == []
+
+
+def test_gex_broker_stocks_sends_single_stock_flip_rejection_puts_only(ledger, monkeypatch):
+    from tests.test_engine import S
+    from tests.test_gex_plan import prof
+    from src.strategy import gex_plan as gp
+
+    engine, broker, _ = make_engine(ledger, at(10, 30), settings=S(gex_broker=False, gex_broker_stocks=True,
+                                                                     gex_flip_rules="classic"))
+    o = next(x for x in engine.market.chain("SPY", TODAY).options if x.put_call == "P" and x.bid > 0)
+    p = prof(spot=98.5, flip=99.0, net=-1e6, em=1.0)
+    idea = gp.Idea("NVDA", "ACTIVE", side="PUT", setup="Rejected at gamma flip (negative gamma)", level=99.0,
+                   stop=99.25, target=98.0, contract=o.symbol, mid=1.0, ask=1.05, delta=-0.4, grade="B", rate=60,
+                   expiry=TODAY + timedelta(days=4), dte=4)
+
+    assert gp.stock_broker_filter(idea, at(10, 30)) == ""
+    assert "not a single stock" in gp.stock_broker_filter(gp.replace(idea, ticker="SPY"), at(10, 30))
+    assert "paper only" in gp.stock_broker_filter(gp.replace(idea, setup="Put-wall bounce (positive gamma)"), at(10, 30))
+    assert "paper only" in gp.stock_broker_filter(gp.replace(idea, side="CALL"), at(10, 30))
+    assert "DTE" in gp.stock_broker_filter(gp.replace(idea, dte=14), at(10, 30))
+    assert gp.stock_broker_filter(idea, at(9, 40)).startswith("outside")
+
+    monkeypatch.setattr(gp, "FIXED_TICKERS", ["NVDA"])
+    monkeypatch.setattr(gp, "analyse", lambda m, n, t, now: {"idea": idea, "profile": p} if t == "NVDA" else {})
+    engine.gex_ideas(at(10, 30), scan=True)
+    t = ledger.open_trades()[0]
+    assert t["underlying"] == "NVDA" and t["symbol"] == o.symbol and t["qty"] == 1
+    assert t["notes"].startswith("gex_idea|Rejected at gamma flip") and t["underlying_stop"] == 99.25
+
+    monkeypatch.setattr(ledger, "alert_once", lambda key: True)       # premium cap: 1 contract above it is skipped
+    amd = gp.replace(idea, ticker="AMD")
+    engine.s.gex_broker_stock_max_premium = 50.0
+    assert engine._gex_broker_enter(amd, at(10, 40), stock=True) is False
+    engine.s.gex_broker_stock_max_premium = 300.0
+    assert engine._gex_broker_enter(amd, at(10, 40), stock=True) is True
+
+
+def test_gex_broker_stocks_respects_max_open(ledger, monkeypatch):
+    from tests.test_engine import S
+    from src.strategy import gex_plan as gp
+
+    engine, _, _ = make_engine(ledger, at(10, 30), settings=S(gex_broker_stocks=True, gex_broker_stock_max_open=1))
+    o = next(x for x in engine.market.chain("SPY", TODAY).options if x.put_call == "P" and x.bid > 0)
+    idea = gp.Idea("NVDA", "ACTIVE", side="PUT", setup="Rejected at gamma flip (negative gamma)", level=99.0,
+                   stop=99.25, target=98.0, contract=o.symbol, mid=1.0, ask=1.05, delta=-0.4, grade="B", rate=60,
+                   expiry=TODAY, dte=0)
+    assert engine._gex_broker_enter(idea, at(10, 30), stock=True) is True
+    assert engine._gex_broker_enter(gp.replace(idea, ticker="AMD"), at(10, 35), stock=True) is False
+
+
+def test_gex_stock_slice_has_its_own_limits(ledger, monkeypatch):
+    from tests.test_engine import S
+    from src.strategy import gex_plan as gp
+
+    engine, _, _ = make_engine(ledger, at(10, 30), settings=S(gex_broker_stocks=True, gex_broker_stock_max_per_day=1))
+    o = next(x for x in engine.market.chain("SPY", TODAY).options if x.put_call == "P" and x.bid > 0)
+    idea = gp.Idea("NVDA", "ACTIVE", side="PUT", setup="Rejected at gamma flip (negative gamma)", level=99.0,
+                   stop=99.25, target=98.0, contract=o.symbol, mid=1.0, ask=1.05, delta=-0.4, grade="B", rate=60,
+                   expiry=TODAY, dte=0)
+    assert engine._gex_broker_enter(idea, at(10, 30), stock=True) is True
+    assert engine._main_counts(TODAY)[:2] == (0, 0)                     # first candle's limits do not see it
+    t = ledger.open_trades()[0]
+    ledger.update_trade(t["id"], status="CLOSED")
+    assert engine._gex_broker_enter(gp.replace(idea, ticker="AMD"), at(10, 35), stock=True) is False   # 1 a day
