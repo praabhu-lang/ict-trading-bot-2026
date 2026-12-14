@@ -17,7 +17,12 @@ def S(**kw):
     """The bear fixture is SPY itself trading above its VWAP, so SPY alignment is off here (tested separately).
     Its score is 75 (VRZ 30 + volume 20 + trend 15 + GEX call wall 10), so the tiers are set to 75."""
     return Settings(**{"universe": ["SPY"], "require_spy_align": False, "min_convergence": 75,
-                       "option_min_score": 75, **kw})
+                       "option_min_score": 75, **BOOKS_ON, **kw})
+
+
+# Paper books and GEX setups switched off by default on 2026-12-14 (losing since Jun 4); tests still exercise them.
+BOOKS_ON = {"bio_paper": True, "l45_paper": True, "vrz_paper": True, "debate_mode": "paper", "gex_paper_off": [],
+            "qf_now_books": True}
 
 
 def at(hh, mm, ss=0, d=TODAY):

@@ -1,4 +1,5 @@
 """Last-45-minute fade (paper only): votes, confirmation, spread sizing, and the engine's simulated XSP spread."""
+import functools
 from datetime import date, datetime, time, timedelta
 
 import pytest
@@ -7,6 +8,9 @@ from src.agents.execution_agent import ExecutionAgent
 from src.agents.orchestrator import TradingEngine
 from src.core.clock import ET, FixedClock
 from src.core.settings import Settings
+
+# The book is off by default since 2026-12-14; these tests still exercise it.
+BS = functools.partial(Settings, l45_paper=True)
 from src.data.models import occ_symbol
 from src.strategy import last45 as l45
 from tests.helpers import FakeBroker, FakeMarket, FakeNews, FakeNotifier, frame, make_chain
@@ -47,7 +51,7 @@ def engine_at(ledger, spy, xsp, settings=None):  # noqa: F811
     market = FakeMarket({"SPY": spy, "XSP": xsp}, {"XSP": chain})
     market.option_quotes = {o.symbol: (o.bid, o.ask) for o in chain.options}
     broker, notifier = FakeBroker(), FakeNotifier()
-    eng = TradingEngine(settings or Settings(), ledger, broker, market, FakeNews(), notifier, FixedClock(at(15, 0)),
+    eng = TradingEngine(settings or BS(), ledger, broker, market, FakeNews(), notifier, FixedClock(at(15, 0)),
                         ExecutionAgent(broker, wait_seconds=0, poll_seconds=0, sleep=lambda _: None))
     return eng, broker, market, notifier
 
@@ -126,6 +130,6 @@ def test_engine_skips_weak_vote_missed_window_and_no_confirmation(ledger):  # no
     rec = ledger.get_kv(f"last45_paper:{d3}")
     assert rec["status"] == "SKIPPED" and "closed our way" in rec["reason"]
 
-    eng.s = Settings(l45_paper=False)
+    eng.s = BS(l45_paper=False)
     eng.last45_paper(at(15, 16, d=date(2026, 11, 2)))
     assert ledger.get_kv("last45_paper:2026-11-02") is None

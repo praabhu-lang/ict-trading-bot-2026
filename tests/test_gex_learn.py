@@ -320,3 +320,24 @@ def test_gex_broker_checks_news_right_before_buying(ledger, monkeypatch):
     engine.news = _CountingNews(blocked=False)
     ledger.set_kv("news_market_shock", None)                          # drop the cached block
     assert engine._gex_broker_enter(idea, at(12, 5)) is True and [x["side"] for x in broker.submitted] == ["buy"]
+
+
+def test_default_settings_skip_losing_setups_in_paper_books(ledger, monkeypatch):
+    """2026-12-14: put-wall bounce, flip reclaim and momentum below flip are no longer paper-tracked by default."""
+    from src.core.settings import Settings
+    from tests.test_engine import S
+    from tests.test_gex_plan import prof
+    from src.strategy import gex_plan as gp
+
+    off = Settings().gex_paper_off
+    assert "Put-wall bounce (positive gamma)" in off and "Rejected at gamma flip (negative gamma)" not in off
+    engine, _, _ = make_engine(ledger, at(10, 35), settings=S(gex_paper_off=off))
+    chain = engine.market.chain("SPY", TODAY)
+    o = next(x for x in chain.options if x.put_call == "C" and x.bid > 0)
+    p = prof()
+    idea = gp.Idea("SPY", "ACTIVE", side="CALL", setup="Put-wall bounce (positive gamma)", level=p.spot - 0.1,
+                   stop=p.spot - 1.0, target=p.spot + 1.0, contract=o.symbol, mid=1.0, ask=1.05, delta=0.4,
+                   grade="A", rate=80)
+    monkeypatch.setattr(gp, "analyse", lambda m, n, t, now: {"idea": idea, "profile": p} if t == "SPY" else {})
+    engine.gex_ideas(at(10, 35), scan=True)
+    assert ledger.get_kv("gex_ideas_open") == []

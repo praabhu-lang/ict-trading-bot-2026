@@ -1,4 +1,5 @@
 """QQQ +2 sigma VWAP fade (paper only): signal, exits, and the engine's simulated 1DTE put."""
+import functools
 from datetime import date, datetime, time, timedelta
 
 import pytest
@@ -7,6 +8,9 @@ from src.agents.execution_agent import ExecutionAgent
 from src.agents.orchestrator import TradingEngine
 from src.core.clock import ET, FixedClock
 from src.core.settings import Settings
+
+# The book is off by default since 2026-12-14; these tests still exercise it.
+BS = functools.partial(Settings, qf_now_books=True)
 from src.data.models import occ_symbol
 from src.strategy import qqq_fade as qf
 from src.strategy.gex import GexResult
@@ -39,7 +43,7 @@ def engine_at(ledger, bars, flip=99.0, settings=None):  # noqa: F811
     market.gexbot_levels = lambda sym, now, view="full": (
         None if flip is None else GexResult(1.0e9, "POSITIVE", 102.0, 98.0, flip))
     broker, notifier = FakeBroker(), FakeNotifier()
-    eng = TradingEngine(settings or Settings(), ledger, broker, market, FakeNews(), notifier, FixedClock(at(11, 0)),
+    eng = TradingEngine(settings or BS(), ledger, broker, market, FakeNews(), notifier, FixedClock(at(11, 0)),
                         ExecutionAgent(broker, wait_seconds=0, poll_seconds=0, sleep=lambda _: None))
     return eng, broker, market, notifier
 
@@ -182,14 +186,14 @@ def test_engine_skips_below_or_unknown_zero_gamma_and_when_off(ledger):  # noqa:
     assert ledger.get_kv(f"qqq_fade_paper:{d2}")["signals"][0]["reason"] == "zero gamma unknown"
 
     d3 = date(2026, 10, 30)
-    eng, *_ = engine_at(ledger, qqq_day(d=d3), flip=None, settings=Settings(qf_require_pos_gamma=False))
+    eng, *_ = engine_at(ledger, qqq_day(d=d3), flip=None, settings=BS(qf_require_pos_gamma=False))
     eng.market._chains["QQQ"] = make_chain(100.2, today=d3, underlying="QQQ", dtes=(0, 3))
     eng.market.option_quotes = {o.symbol: (o.bid, o.ask) for o in eng.market._chains["QQQ"].options}
     eng.qqq_fade_paper(at(11, 21, d=d3))                              # Friday: next expiry is Monday
     assert books(ledger)["flat_now"]["expiry"] == "2026-11-02"
 
     d4 = date(2026, 11, 3)                                            # Friday's puts close on Tuesday's first cycle
-    eng, *_ = engine_at(ledger, qqq_day(d=d4), settings=Settings(qf_paper=False))
+    eng, *_ = engine_at(ledger, qqq_day(d=d4), settings=BS(qf_paper=False))
     eng.market.option_quotes = {occ_symbol("QQQ", date(2026, 11, 2), "P", 101): (1.0, 1.1)}
     eng.qqq_fade_paper(at(9, 31, d=d4))
     assert not any(books(ledger).values()) and ledger.get_kv(f"qqq_fade_paper:{d4}") is None

@@ -1,3 +1,4 @@
+import functools
 from datetime import date, datetime, time
 
 import pytest
@@ -8,6 +9,9 @@ from src.agents.news_agent import NewsResult
 from src.core.clock import ET
 from src.core.ledger import Ledger
 from src.core.settings import Settings
+
+# The book is off by default since 2026-12-14; these tests still exercise it.
+BS = functools.partial(Settings, bio_paper=True)
 from src.strategy import biotech_gap as bg
 from tests.helpers import FakeNotifier
 
@@ -55,14 +59,14 @@ def test_news_verdict_needs_a_catalyst_and_no_buyout_or_offering():
 
 
 def test_sizing_obeys_risk_position_and_liquidity_caps():
-    s = Settings()
+    s = BS()
     assert bg.size(9000, 10.0, s, 1e9) == 225                        # 25% cap: $2,250 / $10 (risk cap would be 300)
     assert bg.size(9000, 10.0, s, 10_000) == 100                     # 1% of pre-market volume
-    assert bg.size(9000, 100.0, Settings(bio_stop_pct=0.50), 1e9) == 9   # risk: $450 / $50 stop distance
+    assert bg.size(9000, 100.0, BS(bio_stop_pct=0.50), 1e9) == 9   # risk: $450 / $50 stop distance
 
 
 def test_scan_opens_paper_position_with_guardrails(ledger):
-    s = Settings()
+    s = BS()
     n = FakeNotifier()
     schwab = Schwab({"CAPR": gapper(), "MRNA": gapper(last=5.5),           # MRNA only +10%: ignored
                      "SRPT": gapper(status="Halted"), "VNDA": gapper(avg=50_000)})
@@ -78,7 +82,7 @@ def test_scan_opens_paper_position_with_guardrails(ledger):
 
 
 def test_scan_skips_when_news_unknown_or_buyout(ledger):
-    s = Settings()
+    s = BS()
     q = Schwab({"CAPR": gapper()})
     assert run_biotech_scan(s, ledger, q, News([], ok=None), FakeNotifier(), at(7, 0))["opened"] == []
     ledger.set_kv(f"bio_scan:{DAY.isoformat()}", {})
@@ -86,7 +90,7 @@ def test_scan_skips_when_news_unknown_or_buyout(ledger):
 
 
 def test_settle_target_stop_and_regular_session_noop(ledger):
-    s = Settings()
+    s = BS()
     run_biotech_scan(s, ledger, Schwab({"CAPR": gapper()}), News(["CAPR FDA approval"]), FakeNotifier(), at(7, 0))
     assert run_biotech_scan(s, ledger, Schwab({}), News([]), FakeNotifier(), at(10, 0))["skipped"].startswith("regular")
     bar = {"openPrice": 7.5, "highPrice": 9.5, "lowPrice": 7.2, "regularMarketLastPrice": 9.0}
@@ -96,7 +100,7 @@ def test_settle_target_stop_and_regular_session_noop(ledger):
 
 
 def test_exit_on_bar_gap_through_stop_fills_at_open():
-    s = Settings()
+    s = BS()
     pos = {"stop": 8.5, "target": 13.0, "held": 0}
     assert bg.exit_on_bar(pos, 6.0, 7.0, 5.5, 6.5, s) == (6.0, "STOP_GAP")
     assert bg.exit_on_bar({**pos, "held": 19}, 10, 11, 9, 10.5, s) == (10.5, "TIME")
@@ -129,7 +133,7 @@ def test_shadow_mode_records_llm_but_still_trades(ledger):
     llm = StubLLM(WEBCAST)
     n = FakeNotifier()
     news = News(["IRON sets APOLLO Phase 3 results webcast"], llm=llm)
-    r = run_biotech_scan(Settings(), ledger, Schwab({"IRON": {**gapper(), "description": "DISC MEDICINE INC"}}), news,
+    r = run_biotech_scan(BS(), ledger, Schwab({"IRON": {**gapper(), "description": "DISC MEDICINE INC"}}), news,
                          n, at(7, 30))
     assert r["opened"] == ["IRON"]
     pos = ledger.get_kv("bio_paper_open")[0]
@@ -141,18 +145,18 @@ def test_shadow_mode_records_llm_but_still_trades(ledger):
 def test_veto_mode_skips_unconfirmed_and_off_mode_skips_llm(ledger):
     q = Schwab({"IRON": gapper()})
     titles = ["IRON sets APOLLO Phase 3 results webcast"]
-    r = run_biotech_scan(Settings(bio_llm_mode="veto"), ledger, q, News(titles, llm=StubLLM(WEBCAST)),
+    r = run_biotech_scan(BS(bio_llm_mode="veto"), ledger, q, News(titles, llm=StubLLM(WEBCAST)),
                          FakeNotifier(), at(7, 0))
     assert r["opened"] == []
     assert ledger.get_kv(f"bio_scan:{DAY.isoformat()}")["IRON"]["decision"].startswith("skip: LLM scheduled")
     ledger.set_kv(f"bio_scan:{DAY.isoformat()}", {})
-    r = run_biotech_scan(Settings(bio_llm_mode="veto"), ledger, q, News(titles, llm=StubLLM(RESULTS)),
+    r = run_biotech_scan(BS(bio_llm_mode="veto"), ledger, q, News(titles, llm=StubLLM(RESULTS)),
                          FakeNotifier(), at(7, 30))
     assert r["opened"] == ["IRON"]
     ledger.set_kv(f"bio_scan:{DAY.isoformat()}", {})
     ledger.set_kv("bio_paper_open", [])
     off = StubLLM(RESULTS)
-    run_biotech_scan(Settings(bio_llm_mode="off"), ledger, q, News(titles, llm=off), FakeNotifier(), at(8, 0))
+    run_biotech_scan(BS(bio_llm_mode="off"), ledger, q, News(titles, llm=off), FakeNotifier(), at(8, 0))
     assert not off.prompts and ledger.get_kv("bio_paper_open")[0]["llm"] is None
 
 

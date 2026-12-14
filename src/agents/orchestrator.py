@@ -1095,7 +1095,8 @@ class TradingEngine:
             sig.update(status="SKIPPED", reason="zero gamma unknown" if flip is None else f"below zero gamma {flip:g}")
             return
         sig.update(status="SIGNAL", confirm="WAITING", books={})
-        self._qf_enter(sig, [b for b in qf.BOOKS if b.endswith("_now")], books, now)
+        if s.qf_now_books:
+            self._qf_enter(sig, [b for b in qf.BOOKS if b.endswith("_now")], books, now)
 
     def _zero_gex(self, ticker: str, now: datetime):
         """(0DTE GexResult, source): gexbot when a key is configured and answers, else our own levels from the
@@ -1806,7 +1807,7 @@ class TradingEngine:
         from ..strategy import gex_learn as gl
 
         today = now.date().isoformat()
-        if idea.status != "ACTIVE" or any(r["ticker"] == idea.ticker for r in book):
+        if idea.status != "ACTIVE" or idea.setup in self.s.gex_paper_off or any(r["ticker"] == idea.ticker for r in book):
             return
         if not self.ledger.alert_once(f"{key}:{today}:{idea.ticker}:{idea.setup}"):
             return

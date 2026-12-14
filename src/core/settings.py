@@ -169,7 +169,7 @@ class Settings:
     fc_entry_chase_rounds: int = 3       # re-quotes while chasing (one order wait each); 0 = never above the ask
 
     # --- Biotech pre-market gap-up: PAPER ONLY, simulated on Schwab quotes (src/strategy/biotech_gap.py) ---
-    bio_paper: bool = True
+    bio_paper: bool = False             # off 2026-12-14: 0/3, -$1,057 since Jun 4 (paper review)
     bio_min_gap: float = 0.30            # pre-market last >= prev close x 1.30
     bio_min_price: float = 1.0
     bio_min_dollar_vol: float = 5e6      # avg daily $ volume (10-day avg volume x prev close)
@@ -196,7 +196,7 @@ class Settings:
     fomc_fee: float = 1.50               # $ per contract per side
 
     # --- Last-45-minute fade: PAPER ONLY, XSP 0DTE debit spread held to cash settlement (src/strategy/last45.py) ---
-    l45_paper: bool = True
+    l45_paper: bool = False              # off 2026-12-14: -$949 over 13 since Jun 4 (paper review)
     l45_symbol: str = "XSP"              # cash-settled Mini-SPX, daily expiries, $1 strikes
     l45_budget: float = 300.0            # $ per day: debit x 100 x spreads + fees (one spread is ~$160)
     l45_min_votes: int = 2               # net fade votes (of 5) needed to trade
@@ -207,9 +207,11 @@ class Settings:
     qf_flat_qty: int = 6                 # puts in the two flat books (the scale-in books build up to 1+2+3)
     qf_require_pos_gamma: bool = True    # only above the 0DTE zero-gamma level (gexbot, else Schwab); skip when unknown
     qf_fee: float = 0.65                 # $ per contract per side
+    qf_now_books: bool = False           # flat_now / scale_now: off 2026-12-14, negative since Jun 4; the confirm
+                                         # books (flat +$803, scale +$515) keep running
 
     # --- VRZ universe scan as PAPER trades while first_candle is the strategy (simulated stock trades) ---
-    vrz_paper: bool = True
+    vrz_paper: bool = False              # off 2026-12-14: -$353 over 20 since Jun 4 (paper review)
 
     # --- GEX ideas (dashboard tab): PAPER tracking of every ACTIVE call/put idea (src/strategy/gex_plan.py) ---
     gex_ideas: bool = True
@@ -219,8 +221,12 @@ class Settings:
     gex_confirm_rules: str = "shadow"    # off | shadow | enforce - 2 closes past the flip + SPY/QQQ/SPX agree (gex_plan)
     gex_broker: bool = False             # send gex_plan.broker_filter ideas to the (paper) broker, booked in the ledger
     gex_broker_qty: int = 1
+    # Setups no longer paper-tracked (2026-12-14 review, Jun 4-Dec 11): put-wall bounce -13.7R over 95, flip reclaim
+    # -10.1R, momentum below flip negative. Paper books only: the gex_broker slice is unchanged.
+    gex_paper_off: list[str] = field(default_factory=lambda: [
+        "Put-wall bounce (positive gamma)", "Gamma-flip reclaim", "Momentum below flip (negative gamma)"])
     # --- Trade debate (src/agents/debate.py): scanner -> bull agent / bear agent -> judge, PAPER book only ---
-    debate_mode: str = "paper"           # off | paper | broker (broker = paper account; only once it shows a profit)
+    debate_mode: str = "off"             # off | paper | broker. Off 2026-12-14: judge TRADE calls 0/3, debate_log -$236
     debate_capital: float = 5_000.0      # broker sleeve; notional per trade <= (this + its realized P&L) / debate_max_open
     debate_risk_per_trade: float = 100.0  # $ lost if the underlying hits the judge's stop (sets the contracts)
     debate_max_open: int = 2
