@@ -417,3 +417,84 @@ def test_gex_stock_slice_has_its_own_limits(ledger, monkeypatch):
     t = ledger.open_trades()[0]
     ledger.update_trade(t["id"], status="CLOSED")
     assert engine._gex_broker_enter(gp.replace(idea, ticker="AMD"), at(10, 35), stock=True) is False   # 1 a day
+
+
+def _live_engine(ledger, monkeypatch, **settings):
+    from tests.test_engine import S
+    from tests.test_gex_plan import prof  # noqa: F401
+    from src.agents.execution_agent import ExecutionAgent
+    from tests.helpers import FakeBroker
+
+    class LiveBroker(FakeBroker):
+        name, is_paper = "alpaca_live", False
+
+    engine, paper, notifier = make_engine(ledger, at(10, 30), settings=S(gex_broker_stocks=True, **settings))
+    live = LiveBroker(equity=5_000.0)
+    engine.live_broker = live
+    engine.live_execution = ExecutionAgent(live, wait_seconds=0, poll_seconds=0, sleep=lambda _: None)
+    monkeypatch.setenv("ALLOW_LIVE_TRADING", "true")
+    engine.status = {"errors": []}
+    return engine, paper, live, notifier
+
+
+def _stock_idea(engine, ticker="NVDA"):
+    from src.strategy import gex_plan as gp
+
+    o = next(x for x in engine.market.chain("SPY", TODAY).options if x.put_call == "P" and x.bid > 0)
+    return gp.Idea(ticker, "ACTIVE", side="PUT", setup="Rejected at gamma flip (negative gamma)", level=99.0,
+                   stop=99.25, target=98.0, contract=o.symbol, mid=1.0, ask=1.05, delta=-0.4, grade="B", rate=60,
+                   expiry=TODAY + timedelta(days=4), dte=4)
+
+
+def test_gex_stocks_live_orders_go_to_the_live_account_and_are_managed_there(ledger, monkeypatch):
+    engine, paper, live, notifier = _live_engine(ledger, monkeypatch, gex_stocks_live=True)
+    idea = _stock_idea(engine)
+    assert engine._gex_broker_enter(idea, at(10, 30), stock=True) is True
+    t = ledger.open_trades()[0]
+    assert t["broker"] == "alpaca_live" and live.submitted and not paper.submitted
+    assert any(s.startswith("🚀 LIVE OPENED") for s in notifier.sent)
+
+    engine.reconcile()                                     # held on the live account: stays open, paper untouched
+    assert ledger.open_trades() and not engine.status.get("unmanaged_positions")
+    engine.manage_exits(at(10, 31), force_reason="MANUAL_FLATTEN")
+    assert not ledger.open_trades() and not paper.submitted
+    assert live.submitted[-1]["side"] == "sell"
+
+
+def test_gex_stocks_live_without_the_live_account_sends_nothing(ledger, monkeypatch):
+    engine, paper, live, _ = _live_engine(ledger, monkeypatch, gex_stocks_live=True)
+    engine.live_broker = engine.live_execution = None              # keys missing: no fallback to paper
+    assert engine._gex_broker_enter(_stock_idea(engine), at(10, 30), stock=True) is False
+    assert not paper.submitted and not ledger.open_trades()
+    assert any("live account is not connected" in e for e in engine.status.get("errors", []))
+
+    engine, paper, live, _ = _live_engine(ledger, monkeypatch, gex_stocks_live=True)
+    monkeypatch.setenv("ALLOW_LIVE_TRADING", "false")             # second key off: nothing either
+    assert engine._gex_broker_enter(_stock_idea(engine, "AMD"), at(10, 30), stock=True) is False
+    assert not live.submitted and not paper.submitted
+
+
+def test_live_trade_is_never_booked_closed_when_the_live_account_is_missing(ledger, monkeypatch):
+    engine, paper, live, _ = _live_engine(ledger, monkeypatch, gex_stocks_live=True)
+    assert engine._gex_broker_enter(_stock_idea(engine), at(10, 30), stock=True) is True
+    engine.live_broker = engine.live_execution = None
+    engine.status = {"errors": []}
+    engine.reconcile()
+    engine.manage_exits(at(10, 31), force_reason="MANUAL_FLATTEN")
+    assert ledger.open_trades()[0]["status"] == "OPEN" and not paper.submitted
+    assert any("not connected" in e for e in engine.status["errors"])
+
+
+def test_live_slice_off_keeps_the_stock_slice_on_paper(ledger, monkeypatch):
+    engine, paper, live, _ = _live_engine(ledger, monkeypatch, gex_stocks_live=False)
+    assert engine._gex_broker_enter(_stock_idea(engine), at(10, 30), stock=True) is True
+    assert ledger.open_trades()[0]["broker"] == "alpaca_paper" and paper.submitted and not live.submitted
+
+
+def test_open_live_trade_does_not_move_the_main_engine_to_live(ledger):
+    from src.app import _effective_broker_name
+    from tests.test_engine import S
+
+    ledger.open_trade(trade_date=TODAY.isoformat(), broker="alpaca_live", underlying="NVDA", symbol="X",
+                      asset_class="option", direction="bear", qty=1, entry_price=1.0, notes="gex_idea|x")
+    assert _effective_broker_name(S(), ledger) == "alpaca_paper"

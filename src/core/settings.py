@@ -232,6 +232,8 @@ class Settings:
     gex_broker_stock_max_premium: float = 300.0   # 1 contract costing more is skipped (premium = the max loss)
     gex_broker_stock_max_open: int = 3
     gex_broker_stock_max_per_day: int = 4   # own limits: not counted in max_open_positions / max_trades_per_day
+    gex_stocks_live: bool = False        # the single-stock slice orders go to the LIVE account (alpaca_live keys +
+    gex_live_reserve: float = 0.0        # ALLOW_LIVE_TRADING=true on the job); cash the slice never touches there
     # Setups no longer paper-tracked (2026-12-14 review, Jun 4-Dec 11): put-wall bounce -13.7R over 95, flip reclaim
     # -10.1R, momentum below flip negative. Paper books only: the gex_broker slice is unchanged.
     gex_paper_off: list[str] = field(default_factory=lambda: [
@@ -302,6 +304,7 @@ class Settings:
         "gex_broker_chase_pct": (0.0, 0.25),
         "gex_broker_chase_rounds": (0, 10),
         "gex_broker_stock_max_per_day": (0, 20),
+        "gex_live_reserve": (0.0, 100_000_000.0),
         "debate_max_per_scan": (0, 10),
         "debate_capital": (0.0, 1_000_000.0),
         "debate_risk_per_trade": (10.0, 5_000.0),

@@ -19,7 +19,7 @@ import sys
 from datetime import date, timedelta
 
 from .agents.news_agent import NewsAgent
-from .agents.orchestrator import TradingEngine
+from .agents.orchestrator import LIVE_BROKER, TradingEngine
 from .agents.premarket import run_premarket
 from .alerts.notifier import Notifier
 from .brokers import BrokerUnavailable, make_broker
@@ -42,12 +42,30 @@ def load_settings(store: Store) -> Settings:
 
 def _effective_broker_name(settings: Settings, ledger: Ledger) -> str:
     """Never switch platforms with positions open: finish managing them on their broker first."""
-    open_brokers = {t["broker"] for t in ledger.open_trades()}
+    # The live GEX slice's trades live on their own account (engine.live_broker): they never move the main engine.
+    open_brokers = {t["broker"] for t in ledger.open_trades() if t["broker"] != LIVE_BROKER}
     if open_brokers and settings.broker not in open_brokers:
         name = sorted(open_brokers)[0]
         ledger.log("WARN", f"Broker switch to {settings.broker} deferred: open trades on {name}")
         return name
     return settings.broker
+
+
+def _live_broker(settings: Settings, ledger: Ledger, broker, store, notifier, clock):
+    """The real-money account of the single-stock GEX slice: needed while gex_stocks_live is on or a trade booked
+    on it is still open. None (with an alert) when it cannot be built - never a silent fallback to paper."""
+    needed = settings.gex_stocks_live or any(t["broker"] == LIVE_BROKER for t in ledger.open_trades())
+    if not needed:
+        return None
+    if broker.name == LIVE_BROKER:
+        return broker
+    try:
+        return make_broker(LIVE_BROKER, store)
+    except BrokerUnavailable as exc:
+        ledger.log("ERROR", f"Live GEX account unavailable: {exc}")
+        notifier.send("🛑 Live GEX account unavailable", f"<p>{exc}</p><p>No live orders this run; open live trades "
+                      f"are not managed until it is fixed.</p>", dedupe_key=f"live_broker:{clock.now().date()}:{exc}")
+        return None
 
 
 def cmd_run(minutes: float, single: bool = False, flatten: bool = False) -> int:
@@ -68,7 +86,9 @@ def cmd_run(minutes: float, single: bool = False, flatten: bool = False) -> int:
                               dedupe_key=f"broker:{clock.now().date()}:{exc}")
                 store.upload(LEDGER)
                 return 2
-            engine = TradingEngine(settings, ledger, broker, MarketData.from_env(store), NewsAgent(), notifier, clock)
+            live = _live_broker(settings, ledger, broker, store, notifier, clock)
+            engine = TradingEngine(settings, ledger, broker, MarketData.from_env(store), NewsAgent(), notifier, clock,
+                                   live_broker=live)
 
             def after_cycle():
                 fresh = load_settings(store)

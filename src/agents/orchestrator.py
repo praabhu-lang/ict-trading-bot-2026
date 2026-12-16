@@ -25,7 +25,7 @@ from ..brokers.base import Broker
 from ..core.clock import ET, Clock, is_trading_day, market_close_dt, market_open_dt
 from ..core.events import CPI_RELEASE_DAYS, FOMC_DECISION_DAYS, EventCalendar, fomc_adjacent
 from ..core.ledger import Ledger
-from ..core.settings import OPTIONS_ONLY, Settings
+from ..core.settings import OPTIONS_ONLY, Settings, live_trading_allowed
 from ..data.market import BAR_MINUTES, MarketData
 from ..data.models import MarketDataUnavailable
 from ..strategy import first_candle as fc
@@ -41,6 +41,7 @@ from .news_agent import NewsAgent, llm_veto
 from .vol_debate import TAG as VOL_TAG
 
 DEBATE_TAG = "debate"                   # trade-debate broker orders (notes debate|...); not vol_debate
+LIVE_BROKER = "alpaca_live"             # the real-money account of the single-stock GEX slice (gex_stocks_live)
 from .risk_agent import Gate, account_gate, flatten_time, open_risk, reserve_room, session_gate, size_option, size_stock
 
 log = logging.getLogger(__name__)
@@ -62,7 +63,8 @@ def _run_parallel(calls: list) -> list:
 class TradingEngine:
     def __init__(self, settings: Settings, ledger: Ledger, broker: Broker, market: MarketData,
                  news: NewsAgent, notifier: Notifier, clock: Clock | None = None,
-                 execution: ExecutionAgent | None = None):
+                 execution: ExecutionAgent | None = None, live_broker: Broker | None = None,
+                 live_execution: ExecutionAgent | None = None):
         self.s = settings
         self.ledger = ledger
         self.broker = broker
@@ -73,6 +75,10 @@ class TradingEngine:
         self.calendar = EventCalendar(settings.custom_events, settings.event_buffer_minutes)
         self.analyst = MarketAnalystAgent(market, news)
         self.execution = execution or ExecutionAgent(broker)
+        # Real-money account for the single-stock GEX slice only (settings.gex_stocks_live). Everything else stays on
+        # self.broker; each ledger trade is managed on the broker named in its `broker` column.
+        self.live_broker = live_broker
+        self.live_execution = (live_execution or ExecutionAgent(live_broker)) if live_broker is not None else None
         self._last_scan_slot: int | None = None
         self.status: dict = {}
 
@@ -140,11 +146,40 @@ class TradingEngine:
         self.notifier.send(f"⚠️ Engine error: {what}", f"<pre>{html.escape(msg)}</pre>",
                            dedupe_key=f"error:{today}:{what}:{type(exc).__name__}")
 
+    # ------------------------------------------------------------- brokers
+    def _broker_for(self, t: dict) -> Broker | None:
+        """The broker a ledger trade lives on: the live slice's account or the engine's broker. None when that
+        account is not available in this run (its trades are then left alone, never booked as closed)."""
+        if self.live_broker is not None and t.get("broker") == self.live_broker.name:
+            return self.live_broker
+        if t.get("broker") == LIVE_BROKER and (self.broker is None or self.broker.name != LIVE_BROKER):
+            return None
+        return self.broker
+
+    def _exec_for(self, broker: Broker) -> ExecutionAgent:
+        return self.live_execution if broker is self.live_broker and broker is not self.broker else self.execution
+
     # ------------------------------------------------------------- reconcile
     def reconcile(self) -> None:
-        positions = {p.symbol: p for p in self.broker.positions()}
-        managed = set()
+        groups: dict[int, tuple] = {id(self.broker): (self.broker, [])}
+        stranded = []
+        if self.live_broker is not None and self.live_broker is not self.broker:
+            groups[id(self.live_broker)] = (self.live_broker, [])
         for t in self.ledger.open_trades():
+            br = self._broker_for(t)
+            (groups[id(br)][1] if br is not None else stranded).append(t)
+        if stranded:
+            self._error(f"{len(stranded)} open trade(s) on {LIVE_BROKER} but that account is not connected "
+                        f"({', '.join(t['symbol'] for t in stranded)}) - not managed this run",
+                        RuntimeError("check ALLOW_LIVE_TRADING and the live keys"))
+        for br, trades in groups.values():
+            self._reconcile_on(br, trades)
+
+    def _reconcile_on(self, broker: Broker, trades: list[dict]) -> None:
+        live = not broker.is_paper and broker is not self.broker
+        positions = {p.symbol: p for p in broker.positions()}
+        managed = set()
+        for t in trades:
             managed.add(t["symbol"])
             if t["symbol"] in positions:
                 continue
@@ -152,7 +187,7 @@ class TradingEngine:
             leg_ids = _json_list(t.get("exit_order_ids")) + ([t["broker_stop_id"]] if t.get("broker_stop_id") else [])
             for leg_id in leg_ids:
                 try:
-                    leg = self.broker.get_order(leg_id)
+                    leg = broker.get_order(leg_id)
                 except Exception:  # noqa: BLE001
                     continue
                 if leg.status == "filled" and leg.filled_avg_price:
@@ -161,12 +196,14 @@ class TradingEngine:
                     reason = "STOP_LOSS (broker)" if is_stop else "TARGET (broker)" if leg.order_type == "limit" else "BROKER_EXIT"
                     break
             if exit_price is None:
-                exit_price, reason = self._outside_close(t)
+                exit_price, reason = self._outside_close(t, broker)
             pnl = self.ledger.close_trade(t["id"], exit_price, reason, 100.0 if t["asset_class"] == "option" else 1.0)
             self._trade_closed_email(t, exit_price, reason, pnl)
         foreign = [p for p in positions.values() if p.symbol not in managed]
+        if live:   # the live account may hold the user's own long stock: only flag shorts and options there
+            foreign = [p for p in foreign if p.qty < 0 or p.asset_class == "option"]
         unmanaged = [p.symbol for p in foreign]
-        self.status["unmanaged_positions"] = unmanaged
+        self.status["live_unmanaged_positions" if live else "unmanaged_positions"] = unmanaged
         if unmanaged:
             today = self.clock.now().date().isoformat()
             # A short nobody booked is almost always an accident (e.g. a sell stop placed after the shares were
@@ -177,19 +214,21 @@ class TradingEngine:
                 f"P&amp;L ${p.unrealized_pl:+,.2f}</li>" for p in foreign)
             warn = (f"<p><b>{html.escape(', '.join(shorts))} {'is' if len(shorts) == 1 else 'are'} SHORT with no stop. "
                     f"Check the broker's order history and buy to cover if it was not intended.</b></p>") if shorts else ""
+            where = " (LIVE account)" if live else ""
             self.notifier.send(
-                f"⚠️ Unmanaged SHORT position: {', '.join(shorts)}" if shorts else "ℹ️ Positions not managed by the bot",
-                f"{warn}<p>These broker positions are not in the bot's ledger and will not be auto-closed:</p>"
+                (f"⚠️ Unmanaged SHORT position: {', '.join(shorts)}" if shorts else "ℹ️ Positions not managed by the bot")
+                + where,
+                f"{warn}<p>These {broker.name} positions are not in the bot's ledger and will not be auto-closed:</p>"
                 f"<ul>{rows}</ul>",
-                dedupe_key=f"unmanaged:{today}:{','.join(sorted(unmanaged))}",
+                dedupe_key=f"unmanaged:{broker.name}:{today}:{','.join(sorted(unmanaged))}",
             )
 
-    def _outside_close(self, t: dict) -> tuple[float, str]:
+    def _outside_close(self, t: dict, broker: Broker | None = None) -> tuple[float, str]:
         """Exit price for a ledger trade that is gone at the broker with no filled bot order: look for any closing
         fill since it opened (e.g. sold by hand in the broker's app on Nov 5 2026: +$3,084 was booked as -$1,188)."""
         side = "buy" if t["asset_class"] == "stock" and t["direction"] == "bear" else "sell"
         try:
-            fill = self.broker.closing_fill(t["symbol"], side, datetime.fromisoformat(t["opened_at"]))
+            fill = (broker or self.broker).closing_fill(t["symbol"], side, datetime.fromisoformat(t["opened_at"]))
         except Exception as exc:  # noqa: BLE001 - fall back to the old unknown-price booking
             log.warning("closing-fill lookup failed for %s: %s", t["symbol"], exc)
             fill = None
@@ -206,6 +245,10 @@ class TradingEngine:
             return
         flatten_at = flatten_time(now, self.s)
         for t in self.ledger.open_trades():
+            br = self._broker_for(t)
+            if br is None:
+                continue       # its account is not connected this run; reconcile() already alerted
+            ex = self._exec_for(br)
             today_bars = None
             try:
                 today_bars = day_slice(self.market.bars(t["underlying"], now), now.date())
@@ -219,7 +262,7 @@ class TradingEngine:
                     bid, ask = self._option_bid_ask(t["symbol"])
                 else:
                     try:
-                        bid, ask = self.broker.quote(t["symbol"])
+                        bid, ask = br.quote(t["symbol"])
                     except Exception as exc:  # noqa: BLE001
                         log.warning("Quote failed for %s: %s", t["symbol"], exc)
                         bid = ask = 0.0
@@ -245,12 +288,12 @@ class TradingEngine:
                         continue
                 if not self._release_broker_stop(t):
                     continue  # the broker stop already filled; reconcile() books it next cycle
-                fill = self.execution.sell_option(t["symbol"], t["qty"], bid, ask, urgent=reason in URGENT_EXITS)
+                fill = ex.sell_option(t["symbol"], t["qty"], bid, ask, urgent=reason in URGENT_EXITS)
                 self._record_exit(t, fill, reason, 100.0)
             else:
                 price = underlying_px
                 try:
-                    bid, ask = self.broker.quote(t["symbol"])
+                    bid, ask = br.quote(t["symbol"])
                     if bid > 0 and ask > 0:
                         price = (bid + ask) / 2.0
                 except Exception as exc:  # noqa: BLE001
@@ -262,12 +305,13 @@ class TradingEngine:
                 if reason:
                     if not self._release_broker_stop(t):
                         continue  # the broker stop already filled; reconcile() books it next cycle
-                    fill = self.execution.close_stock(t["symbol"])
+                    fill = ex.close_stock(t["symbol"])
                     self._record_exit(t, fill, reason, 1.0)
 
     def _record_exit(self, t: dict, fill, reason: str, multiplier: float) -> None:
+        br = self._broker_for(t) or self.broker
         if fill.qty <= 0:
-            if t["symbol"] not in {p.symbol for p in self.broker.positions()}:
+            if t["symbol"] not in {p.symbol for p in br.positions()}:
                 return  # already closed at the broker (e.g. bracket leg hit); reconcile() books it
             self._error(f"exit for {t['symbol']} ({reason}) did not fill", RuntimeError("will retry next cycle"))
             return
@@ -281,7 +325,8 @@ class TradingEngine:
                                      notes=f"{t.get('notes') or ''} partial exit {fill.qty}@{fill.avg_price:.2f} pnl {partial_pnl:.2f}")
             self.ledger.log("WARN", f"Partial exit {t['symbol']}: {fill.qty}/{t['qty']} - retrying remainder")
             if t["asset_class"] == "option":
-                self._protect_option(t["id"], t["symbol"], remaining, float(t.get("broker_stop_price") or t["stop_price"]))
+                self._protect_option(t["id"], t["symbol"], remaining, float(t.get("broker_stop_price") or t["stop_price"]),
+                                     broker=br)
             return
         pnl = self.ledger.close_trade(t["id"], fill.avg_price, reason, multiplier)
         self.ledger.update_trade(t["id"], exit_order_ids=fill.order_ids)
@@ -291,10 +336,11 @@ class TradingEngine:
         self.manage_exits(self.clock.now(), force_reason=reason)
 
     # ------------------------------------------------- broker-held option stops
-    def _protect_option(self, trade_id: int, symbol: str, qty: float, stop_price: float) -> str | None:
+    def _protect_option(self, trade_id: int, symbol: str, qty: float, stop_price: float,
+                        broker: Broker | None = None) -> str | None:
         """Place a resting sell-stop at the broker so the position is protected even if the engine stops."""
         try:
-            sid = self.broker.submit_stop(symbol, qty, "sell", stop_price)
+            sid = (broker or self.broker).submit_stop(symbol, qty, "sell", stop_price)
         except Exception as exc:  # noqa: BLE001
             self.ledger.update_trade(trade_id, broker_stop_id=None, broker_stop_price=None)
             self.ledger.log("ERROR", f"Broker stop for {symbol} not placed: {exc}")
@@ -313,12 +359,13 @@ class TradingEngine:
         sid = t.get("broker_stop_id")
         if not sid:
             return True
+        br = self._broker_for(t) or self.broker
         try:
-            self.broker.cancel(sid)
+            br.cancel(sid)
         except Exception as exc:  # noqa: BLE001 - may already be filled/cancelled
             log.info("Cancel stop %s: %s", sid, exc)
         try:
-            if self.broker.get_order(sid).status == "filled":
+            if br.get_order(sid).status == "filled":
                 return False
         except Exception:  # noqa: BLE001
             pass
@@ -1647,10 +1694,22 @@ class TradingEngine:
         """Buy a broker_filter idea's contract (settings.gex_broker_qty) and book it in the ledger (notes gex_idea|...)
         so reconcile / manage_exits own it. Paper broker only, auto_trade on, one per ticker per day, reserve kept.
         stock: the single-stock slice (stock_broker_filter): 1 contract, premium <= gex_broker_stock_max_premium,
-        at most gex_broker_stock_max_open open at once."""
+        at most gex_broker_stock_max_open open at once. With gex_stocks_live it goes to the LIVE account instead
+        (self.live_broker, reserve gex_live_reserve), never silently to paper."""
         s, d = self.s, now.date()
-        if not s.auto_trade or not self.broker.is_paper:
-            return False
+        live = stock and s.gex_stocks_live
+        if live:
+            br = self.live_broker
+            if br is None or br.is_paper or not live_trading_allowed():
+                self._error("GEX live slice is on but the live account is not connected",
+                            RuntimeError("set ALLOW_LIVE_TRADING=true and the alpaca_live keys; no order sent"))
+                return False
+            if not s.auto_trade:
+                return False
+        else:
+            br = self.broker
+            if not s.auto_trade or br is None or not br.is_paper:
+                return False
         gex_open = [t for t in self.ledger.open_trades() if (t.get("notes") or "").startswith(GEX_TAG)]
         if any(t["underlying"] == idea.ticker for t in gex_open):
             return False
@@ -1666,7 +1725,13 @@ class TradingEngine:
                                     f"{s.gex_broker_stock_max_premium:,.0f} (gex_broker_stock_max_premium)")
             return False
         try:
-            room = reserve_room(s, self.broker.account().equity, self.broker.positions())
+            if live:
+                room = max(0.0, br.account().equity - s.gex_live_reserve - sum(
+                    abs(p.qty) * p.current_price * (100.0 if p.asset_class == "option" else 1.0)
+                    for p in br.positions() if p.asset_class == "option"))
+                room = min(room, br.account().buying_power)
+            else:
+                room = reserve_room(s, br.account().equity, br.positions())
         except Exception as exc:  # noqa: BLE001 - cannot verify the reserve: do not trade
             self._error("GEX broker reserve check failed", exc)
             return False
@@ -1682,25 +1747,25 @@ class TradingEngine:
         # Chase a market that runs away, but never past the premium cap or the reserve room.
         budget = min(room, s.gex_broker_stock_max_premium) if stock else room
         chase = max(0.0, min(s.gex_broker_chase_pct, budget / (ask * 100 * qty) - 1))
-        fill = self.execution.buy_option(idea.contract, qty, bid, ask, requote=self._option_bid_ask,
-                                         max_chase_pct=chase, chase_rounds=s.gex_broker_chase_rounds)
+        fill = self._exec_for(br).buy_option(idea.contract, qty, bid, ask, requote=self._option_bid_ask,
+                                             max_chase_pct=chase, chase_rounds=s.gex_broker_chase_rounds)
         if not fill.filled:
             self._error(f"GEX entry {idea.contract} did not fill", RuntimeError("no fill"))
             return False
         direction = "bear" if idea.side == "PUT" else "bull"
         self.ledger.open_trade(
-            trade_date=d.isoformat(), broker=self.broker.name, underlying=idea.ticker, symbol=idea.contract,
+            trade_date=d.isoformat(), broker=br.name, underlying=idea.ticker, symbol=idea.contract,
             asset_class="option", direction=direction, qty=fill.qty, entry_price=fill.avg_price,
             underlying_stop=idea.stop, underlying_target=idea.target, signal_score=idea.rate,
             entry_order_id=fill.order_ids[-1],
             notes=f"{GEX_TAG}|{idea.setup}|grade {idea.grade}|level {idea.level}|exp {idea.expiry}",
         )
         self.notifier.send(
-            f"🚀 OPENED {idea.contract} x{fill.qty:g} @ {fill.avg_price:.2f} (GEX {idea.side})",
+            f"🚀 {'LIVE ' if live else ''}OPENED {idea.contract} x{fill.qty:g} @ {fill.avg_price:.2f} (GEX {idea.side})",
             table([{"Underlying": idea.ticker, "Setup": idea.setup, "Grade": idea.grade, "Convergence": idea.rate,
                     "Contract": idea.contract, "Qty": fill.qty, "Fill": fill.avg_price,
                     "Underlying stop": idea.stop, "Underlying target": idea.target,
-                    "Broker": f"{self.broker.name}{' (paper)' if self.broker.is_paper else ' (LIVE)'}"}])
+                    "Broker": f"{br.name}{' (paper)' if br.is_paper else ' (LIVE)'}"}])
             + f"<p>Exits: underlying at the stop or target, else {s.flatten_minutes_before_close} min before the "
               f"close. No premium stop (1 contract, premium is the risk).</p>",
         )
@@ -1929,7 +1994,7 @@ class TradingEngine:
         why = {"TARGET": "underlying reached 3x the first-candle range", "BREAKEVEN": "came back to the entry after +1x",
                "NO_PROGRESS": "had not moved enough by 10:00 CT", "EOD_FLATTEN": "end-of-day flatten"}.get(reason, reason)
         self.notifier.send(
-            f"{icon} CLOSED {t['symbol']} {reason} P&L {pnl:+,.2f}",
+            f"{icon} {'LIVE ' if t.get('broker') == LIVE_BROKER else ''}CLOSED {t['symbol']} {reason} P&L {pnl:+,.2f}",
             table([{"Instrument": t["symbol"], "Qty": t["qty"], "Entry": t["entry_price"], "Exit": price,
                     "Reason": why, "P&L $": pnl, "P&L %": f"{pnl / cost:+.0%}" if cost else "", "Held": held,
                     "Bot P&L total": round(self.ledger.total_realized_pnl(), 2)}]),

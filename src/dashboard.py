@@ -589,6 +589,14 @@ with tab_set:
             help="Paper result since Oct 19 2026: +12.2R over 43 ideas. Same rules as that paper book: the idea's own "
                  "contract (nearest expiry, <= 7 days), 09:45-15:30 ET, out at the idea's stop / target on the stock "
                  "or at the flatten time.")
+        lc = st.columns([3, 1])
+        gex_stocks_live = lc[0].toggle(
+            "🔴 LIVE MONEY: send that single-stock slice to the Alpaca LIVE account instead of paper",
+            settings.gex_stocks_live,
+            help="Needs the Alpaca (live) keys under Platforms and ALLOW_LIVE_TRADING=true on the engine job. If either "
+                 "is missing, nothing is sent (no fallback to paper) and you get an alert. Same limits as above.")
+        gex_live_reserve = lc[1].number_input("Live account: cash never used ($)", 0.0, 10_000_000.0,
+                                              float(settings.gex_live_reserve), 500.0)
         st.subheader("Strategy")
         strat = st.selectbox("Strategy", list(STRATEGIES), index=list(STRATEGIES).index(settings.strategy),
                              format_func=STRATEGIES.get)
@@ -705,7 +713,7 @@ with tab_set:
                 save_control({
                     "broker": broker_choice, "auto_trade": auto_trade, "universe": universe, "news_llm_mode": news_llm,
                     "gex_risk_per_idea": float(gex_risk), "gex_gate_mode": gex_gate, "gex_flip_rules": gex_flip,
-                    "gex_confirm_rules": gex_confirm, "gex_broker": bool(gex_broker), "gex_broker_stocks": bool(gex_broker_stocks), "debate_mode": debate_mode,
+                    "gex_confirm_rules": gex_confirm, "gex_broker": bool(gex_broker), "gex_broker_stocks": bool(gex_broker_stocks), "gex_stocks_live": bool(gex_stocks_live), "gex_live_reserve": float(gex_live_reserve), "debate_mode": debate_mode,
                     "vol_debate_mode": vol_mode, "vol_capital": float(vol_cap),
                     "starting_capital": float(start_cap), "stock_capital": float(stock_cap),
                     "reserve_capital": float(reserve_cap),
