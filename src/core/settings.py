@@ -232,6 +232,14 @@ class Settings:
     gex_broker_stock_max_premium: float = 300.0   # 1 contract costing more is skipped (premium = the max loss)
     gex_broker_stock_max_open: int = 3
     gex_broker_stock_max_per_day: int = 4   # own limits: not counted in max_open_positions / max_trades_per_day
+    # SPY 0DTE call credit spread at the call wall on negative-gamma down days (src/strategy/credit_spread.py).
+    cs_broker: bool = True               # orders on the bot's PAPER account only (Dec 16 2026, user's request)
+    cs_capital: float = 10_000.0         # sleeve (+ its realized P&L) the size is taken from
+    cs_risk_pct: float = 0.08            # full loss of all spreads <= this share of the sleeve
+    cs_width: float = 2.0
+    cs_max_qty: int = 10
+    cs_min_credit: float = 0.05
+    cs_close_buffer: float = 1.0         # at the flatten time buy it back if SPY >= short strike - this; else expire
     gex_stocks_live: bool = False        # the single-stock slice orders go to the LIVE account (alpaca_live keys +
     gex_live_reserve: float = 0.0        # ALLOW_LIVE_TRADING=true on the job); cash the slice never touches there
     # Setups no longer paper-tracked (2026-12-14 review, Jun 4-Dec 11): put-wall bounce -13.7R over 95, flip reclaim
@@ -305,6 +313,12 @@ class Settings:
         "gex_broker_chase_rounds": (0, 10),
         "gex_broker_stock_max_per_day": (0, 20),
         "gex_live_reserve": (0.0, 100_000_000.0),
+        "cs_capital": (0.0, 10_000_000.0),
+        "cs_risk_pct": (0.005, 0.5),
+        "cs_width": (1.0, 10.0),
+        "cs_max_qty": (1, 100),
+        "cs_min_credit": (0.01, 2.0),
+        "cs_close_buffer": (0.0, 10.0),
         "debate_max_per_scan": (0, 10),
         "debate_capital": (0.0, 1_000_000.0),
         "debate_risk_per_trade": (10.0, 5_000.0),

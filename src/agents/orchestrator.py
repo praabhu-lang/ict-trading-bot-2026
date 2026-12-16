@@ -28,6 +28,7 @@ from ..core.ledger import Ledger
 from ..core.settings import OPTIONS_ONLY, Settings, live_trading_allowed
 from ..data.market import BAR_MINUTES, MarketData
 from ..data.models import MarketDataUnavailable
+from ..strategy import credit_spread as cs
 from ..strategy import first_candle as fc
 from ..strategy.gex_plan import BROKER_TAG as GEX_TAG, NOT_STOCKS
 from ..strategy import fomc_react as fr
@@ -128,7 +129,8 @@ class TradingEngine:
                 self.scan_and_trade(now)
             except Exception as exc:  # noqa: BLE001
                 self._error("scan failed", exc)
-        self.status["open_trades"] = len(intraday(self.ledger.open_trades()))
+        # a credit spread held to expiry stays open past the flatten time: it must not hold up the daily summary
+        self.status["open_trades"] = len([t for t in intraday(self.ledger.open_trades()) if not cs.is_cs(t)])
         if is_trading_day(now.date()) and now >= flatten_time(now, self.s) and not self.status["open_trades"]:
             self.daily_summary(now)
         self.status["data_health"] = self.market.health
@@ -181,6 +183,10 @@ class TradingEngine:
         managed = set()
         for t in trades:
             managed.add(t["symbol"])
+            if cs.is_cs(t):
+                managed.add(cs.parse(t["notes"]).get("long", ""))
+                self._cs_reconcile(t, broker, positions)
+                continue
             if t["symbol"] in positions:
                 continue
             exit_price, reason = None, "CLOSED_AT_BROKER"
@@ -249,6 +255,9 @@ class TradingEngine:
             if br is None:
                 continue       # its account is not connected this run; reconcile() already alerted
             ex = self._exec_for(br)
+            if cs.is_cs(t):
+                self._cs_manage(t, now, flatten_at, br, ex, force_reason)
+                continue
             today_bars = None
             try:
                 today_bars = day_slice(self.market.bars(t["underlying"], now), now.date())
@@ -413,8 +422,9 @@ class TradingEngine:
     def _main_counts(self, d) -> tuple[int, int, float]:
         """(trades today, open intraday positions, realized P&L today) without the stock debate slice and the GEX
         single-stock slice, which have their own limits (vol_max_open / vol_max_per_day, gex_broker_stock_*)."""
-        today = [t for t in self.ledger.trades_on(d) if not _is_vol(t) and not _is_gex_stock(t)]
-        open_n = len([t for t in intraday(self.ledger.open_trades()) if not _is_vol(t) and not _is_gex_stock(t)])
+        today = [t for t in self.ledger.trades_on(d) if not _is_vol(t) and not _is_gex_stock(t) and not cs.is_cs(t)]
+        open_n = len([t for t in intraday(self.ledger.open_trades())
+                      if not _is_vol(t) and not _is_gex_stock(t) and not cs.is_cs(t)])
         pnl = sum(float(t.get("realized_pnl") or 0) for t in today if t["status"] == "CLOSED")
         return len(today), open_n, pnl
 
@@ -1422,6 +1432,11 @@ class TradingEngine:
             results = [(t, r) for t, r in ((t, gp.analyse(self.market, None, t, now)) for t in names)
                        if r.get("idea")]
             regimes = {t: gp.regime(r["profile"]) for t, r in results}
+            if self.s.cs_broker:
+                try:
+                    self._cs_enter(results, now)
+                except Exception as exc:  # noqa: BLE001 - the spread must never stop the GEX book
+                    self._error("credit spread entry", exc)
             extra = self._vix_tags()
             for ticker, r in results:
                 idea, strict, p = r["idea"], r.get("strict"), r["profile"]
@@ -1829,6 +1844,180 @@ class TradingEngine:
             + f"<p>{html.escape(rec['why'])}</p>",
         )
         return "FILLED"
+
+    # ------------------------------------------------------- SPY 0DTE call credit spread (paper)
+    def _cs_log(self, entry: dict, keep: int = 2000) -> None:
+        log_ = (self.ledger.get_kv("cs_log") or [])[-(keep - 1):]
+        self.ledger.set_kv("cs_log", log_ + [entry])
+
+    def _cs_enter(self, results: list, now: datetime) -> bool:
+        """The hourly check of the credit-spread rule (strategy/credit_spread.py) and, on a signal, the legged entry on
+        the paper account: buy the long call, then sell the short call sized to what is held. Booked as one ledger
+        row (notes cspread|...)."""
+        s, d = self.s, now.date()
+        h = cs.slot(now)
+        if h is None or not s.auto_trade or self.broker is None or not self.broker.is_paper:
+            return False
+        if not self.ledger.alert_once(f"cs_slot:{d.isoformat()}:{h}"):
+            return False                                        # this hour is already checked
+        if any(cs.is_cs(t) for t in self.ledger.trades_on(d)):
+            return False                                        # one spread a day
+        r = dict(results).get("SPY")
+        entry = {"date": d.isoformat(), "slot": h, "ts": now.isoformat(timespec="seconds")}
+        if not r:
+            self._cs_log({**entry, "why": "no SPY GEX profile"})
+            return False
+        p = r["profile"]
+        bars = (r.get("mtf") or {}).get("today")
+        today_open = float(bars["open"].iloc[0]) if bars is not None and len(bars) else None
+        entry.update(spot=p.spot, open=today_open, net_gex=p.gex.net_gex, call_wall=p.gex.call_wall)
+        why = cs.signal(p, today_open, now) or ("event blackout" if self.calendar.active_blackout(now) else "")
+        sp = None
+        if not why:
+            sp = cs.pick(r.get("chain") or self.market.chain("SPY", d, max_dte=1), float(p.gex.call_wall), s.cs_width, d)
+            why = "" if sp else f"no 0DTE calls at {p.gex.call_wall:g} / +{s.cs_width:g}"
+        if why:
+            self._cs_log({**entry, "why": why})
+            return False
+        sq, lq = self._option_bid_ask(sp.short), self._option_bid_ask(sp.long)
+        credit = cs.est_credit(sq, lq)
+        mine = [t for t in self.ledger.trades(limit=5000) if cs.is_cs(t)]
+        sleeve = s.cs_capital + sum(float(t["realized_pnl"] or 0) for t in mine if t["status"] == "CLOSED")
+        n = cs.qty(sleeve, s.cs_risk_pct, sp.width, credit, s.cs_max_qty)
+        entry.update(short=sp.short, long=sp.long, est_credit=credit, qty=n)
+        if credit < s.cs_min_credit or n < 1:
+            self._cs_log({**entry, "why": f"credit {credit:.2f} / qty {n}"})
+            return False
+        try:
+            room = reserve_room(s, self.broker.account().equity, self.broker.positions())
+        except Exception as exc:  # noqa: BLE001 - cannot verify the reserve: do not trade
+            self._error("credit spread reserve check failed", exc)
+            return False
+        news_block = self._news_block()
+        if sp.width * 100 * n > room or news_block:
+            self._cs_log({**entry, "why": news_block or f"reserve room {room:,.0f}"})
+            return False
+
+        lf = self.execution.buy_option(sp.long, n, lq[0], lq[1], requote=self._option_bid_ask, max_chase_pct=0.10,
+                                       chase_rounds=3)
+        if not lf.filled:
+            self._cs_log({**entry, "why": "long leg did not fill"})
+            self._error(f"credit spread long leg {sp.long} did not fill", RuntimeError("no fill"))
+            return False
+        held = {x.symbol: x.qty for x in self.broker.positions()}.get(sp.long, 0)
+        k = int(min(lf.qty, held))                              # sell only against long calls actually held
+        sq = self._option_bid_ask(sp.short)
+        sf = self.execution.sell_option(sp.short, k, sq[0], sq[1], urgent=False) if k > 0 else None
+        sold = int(sf.qty) if sf else 0
+        if sold < lf.qty:                                       # never leave a long call without its short
+            bq = self._option_bid_ask(sp.long)
+            self.execution.sell_option(sp.long, lf.qty - sold, bq[0], bq[1], urgent=True)
+            self._error(f"credit spread short leg {sp.short}: {sold} of {lf.qty:g} sold",
+                        RuntimeError("the unpaired long calls were sold back"))
+        if sold <= 0:
+            self._cs_log({**entry, "why": "short leg did not fill"})
+            return False
+        net = round(sf.avg_price - lf.avg_price, 2)
+        self.ledger.open_trade(
+            trade_date=d.isoformat(), broker=self.broker.name, underlying="SPY", symbol=sp.short, asset_class="option",
+            direction="bear", qty=sold, entry_price=net, underlying_stop=sp.short_k, signal_score=0,
+            entry_order_id=sf.order_ids[-1], exit_order_ids=lf.order_ids,
+            notes=cs.notes(sp, f"|long_px={lf.avg_price:g}|short_px={sf.avg_price:g}|net_gex={p.gex.net_gex:.3g}"),
+        )
+        self._cs_log({**entry, "why": "", "filled": sold, "credit": net})
+        risk = (sp.width - net) * 100 * sold
+        self.notifier.send(
+            f"🚀 OPENED SPY {sp.short_k:g}/{sp.long_k:g} call credit spread x{sold} @ {net:.2f} credit (paper)",
+            table([{"Short call": sp.short, "Long call": sp.long, "Qty": sold, "Credit": net, "Max loss $": round(risk),
+                    "SPY": p.spot, "Open": today_open, "Call wall": p.gex.call_wall, "Net GEX": f"{p.gex.net_gex:.3g}",
+                    "Broker": f"{self.broker.name} (paper)"}])
+            + f"<p>Rule: negative gamma + SPY below its open, short at the 0DTE call wall. Held to expiry; bought back "
+              f"at the flatten time only if SPY is within ${s.cs_close_buffer:g} of {sp.short_k:g}.</p>",
+        )
+        return True
+
+    def _spy_now(self, now: datetime, broker) -> float | None:
+        try:
+            b = day_slice(self.market.bars("SPY", now), now.date())
+            if len(b):
+                return float(b["close"].iloc[-1])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("No SPY bars for the credit spread: %s", exc)
+        try:
+            bid, ask = broker.quote("SPY")
+            return (bid + ask) / 2 if bid > 0 and ask > 0 else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _cs_manage(self, t: dict, now: datetime, flatten_at: datetime, br, ex, force_reason: str | None) -> None:
+        """Hold to expiry; at the flatten time buy it back only when SPY is near / above the short strike."""
+        f = cs.parse(t["notes"])
+        if force_reason is None:
+            if now < flatten_at or f.get("exp", now.date()) > now.date():
+                return
+            spot = self._spy_now(now, br)
+            if spot is not None and spot < f["short_k"] - self.s.cs_close_buffer:
+                if self.ledger.alert_once(f"cs_hold:{t['id']}"):
+                    self.ledger.log("INFO", f"Credit spread {t['symbol']}: SPY {spot:.2f} < {f['short_k']:g} - "
+                                            f"{self.s.cs_close_buffer:g}, left to expire")
+                return
+        self._cs_close(t, f, force_reason or "NEAR_STRIKE_CLOSE", br, ex)
+
+    def _cs_close(self, t: dict, f: dict, reason: str, br, ex) -> None:
+        """Buy back the short call first (must complete), then sell the long call."""
+        q = float(t["qty"])
+        sb, sa = self._option_bid_ask(t["symbol"])
+        bf = ex.buy_to_close(t["symbol"], q, sb, sa, requote=self._option_bid_ask)
+        if bf.qty < q:
+            self._error(f"credit spread buy-back {t['symbol']}: {bf.qty:g} of {q:g}",
+                        RuntimeError("will retry next cycle"))
+            return
+        lb, la = self._option_bid_ask(f["long"])
+        held = {x.symbol: x.qty for x in br.positions()}.get(f["long"], 0)
+        lf = ex.sell_option(f["long"], min(q, held), lb, la, urgent=reason != "NEAR_STRIKE_CLOSE") if held > 0 else None
+        debit = round(bf.avg_price - ((lf.avg_price * lf.qty / q) if lf and lf.qty else 0.0), 2)
+        pnl = self.ledger.close_trade(t["id"], debit, reason, 100.0)
+        self.ledger.update_trade(t["id"], exit_order_ids=bf.order_ids + (lf.order_ids if lf else []))
+        self._trade_closed_email(t, debit, reason, pnl)
+
+    def _cs_reconcile(self, t: dict, broker, positions: dict) -> None:
+        """Short leg still held: fine (alert if its long leg is gone). Short leg gone: after expiry book the settlement
+        value from SPY's close that day; before it, look for the outside closing fills."""
+        f = cs.parse(t["notes"])
+        today = self.clock.now().date()
+        if t["symbol"] in positions:
+            if f.get("long") not in positions:
+                self._error(f"credit spread {t['symbol']}: the long call {f.get('long')} is gone - the short is naked",
+                            RuntimeError("check the paper account now"))
+            return
+        if f["exp"] < today:
+            settle = None
+            try:
+                b = day_slice(self.market.bars("SPY", self.clock.now()), f["exp"])
+                settle = float(b["close"].iloc[-1]) if len(b) else None
+            except Exception as exc:  # noqa: BLE001
+                log.warning("No SPY close for %s: %s", f["exp"], exc)
+            if settle is None:
+                self._error(f"credit spread {t['symbol']}: no SPY close for {f['exp']}", RuntimeError("left open"))
+                return
+            value = cs.settle_value(settle, f["short_k"], f["width"])
+            reason = "EXPIRED" if value == 0 else f"EXPIRED_ITM (SPY {settle:.2f} - check for assignment)"
+            pnl = self.ledger.close_trade(t["id"], value, reason, 100.0)
+            self._trade_closed_email(t, value, reason, pnl)
+            return
+        opened = datetime.fromisoformat(t["opened_at"])
+        try:
+            bf = broker.closing_fill(t["symbol"], "buy", opened)
+            lf = broker.closing_fill(f["long"], "sell", opened)
+        except Exception:  # noqa: BLE001
+            bf = lf = None
+        if bf is None or not bf.filled_avg_price:
+            self._error(f"credit spread {t['symbol']} is gone at the broker before expiry with no buy-back found",
+                        RuntimeError("left open - check the paper account"))
+            return
+        debit = round(bf.filled_avg_price - (lf.filled_avg_price if lf and lf.filled_avg_price else 0.0), 2)
+        pnl = self.ledger.close_trade(t["id"], debit, "CLOSED_AT_BROKER (outside order)", 100.0)
+        self._trade_closed_email(t, debit, "CLOSED_AT_BROKER (outside order)", pnl)
 
     def _gex_broker_exit(self, t: dict, now: datetime, flatten_at: datetime, bar_px: float | None) -> str | None:
         """STOP_LOSS / TARGET when the underlying (live quote, else the last 5-min close) reaches the idea's levels."""

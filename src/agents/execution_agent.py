@@ -142,6 +142,17 @@ class ExecutionAgent:
             log.info("buy %s chased (ask was %.2f, cap %.2f): %g of %g filled", symbol, ask, cap, filled, qty)
         return Fill(filled, round(cost / filled, 4) if filled else 0.0, ids)
 
+    def buy_to_close(self, symbol: str, qty: float, bid: float, ask: float, requote=None) -> Fill:
+        """Buy back a short option: the buy ladder (chasing up to +10%), then market for anything left - it must
+        complete."""
+        fill = self.buy_option(symbol, qty, bid, ask, requote=requote, max_chase_pct=0.10, chase_rounds=3)
+        if fill.qty >= qty:
+            return fill
+        rest = self._ladder(symbol, qty - fill.qty, "buy", [None])
+        filled = fill.qty + rest.qty
+        cost = fill.qty * fill.avg_price + rest.qty * rest.avg_price
+        return Fill(filled, round(cost / filled, 4) if filled else 0.0, fill.order_ids + rest.order_ids)
+
     # ---- paper: what the ladders above would likely get, from live quotes only (no orders are sent)
     def _paper_ladder(self, symbol: str, side: str, prices: list[float], requote) -> tuple[float, int, float]:
         """Walk the ladder polling `requote` (symbol -> (bid, ask)); a buy limit counts as filled once the live ask

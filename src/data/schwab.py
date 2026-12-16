@@ -136,7 +136,12 @@ class SchwabClient:
         for attempt in range(2):
             headers = {"Authorization": f"Bearer {self._token()}", "Accept": "application/json"}
             headers.update(kwargs.pop("headers", {}) or {})
-            resp = self.http.request(method, f"{API}{path}", headers=headers, timeout=20, **kwargs)
+            try:
+                resp = self.http.request(method, f"{API}{path}", headers=headers, timeout=20, **kwargs)
+            except requests.RequestException as exc:
+                # a timeout / dropped connection is an outage like any other: callers fall back (Alpaca chains)
+                # instead of the whole engine step failing (Dec 16 2026, 15:06 ET read timeout)
+                raise MarketDataUnavailable(f"Schwab {method} {path}: {type(exc).__name__}: {exc}"[:300]) from exc
             if resp.status_code == 401 and attempt == 0:
                 self._access_token = None
                 continue

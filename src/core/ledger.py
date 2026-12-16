@@ -144,6 +144,8 @@ class Ledger:
     def close_trade(self, trade_id: int, exit_price: float, reason: str, multiplier: float) -> float:
         row = self.trade(trade_id)
         sign = 1.0 if (row["asset_class"] == "option" or row["direction"] == "bull") else -1.0
+        if (row.get("notes") or "").startswith("cspread|"):
+            sign = -1.0         # credit spread (src/strategy/credit_spread.py): entry = credit, exit = debit to close
         pnl = round((exit_price - row["entry_price"]) * row["qty"] * multiplier * sign
                     + float(row.get("realized_pnl") or 0), 2)  # + any earlier partial exits
         self.update_trade(

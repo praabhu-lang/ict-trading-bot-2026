@@ -597,6 +597,17 @@ with tab_set:
                  "is missing, nothing is sent (no fallback to paper) and you get an alert. Same limits as above.")
         gex_live_reserve = lc[1].number_input("Live account: cash never used ($)", 0.0, 10_000_000.0,
                                               float(settings.gex_live_reserve), 500.0)
+        cc = st.columns([3, 1])
+        cs_broker = cc[0].toggle(
+            "SPY 0DTE call credit spread at the call wall on negative-gamma down days (paper account only)",
+            settings.cs_broker,
+            help="Checked at 10, 11, 12, 13, 14 ET: SPY 0DTE net GEX < 0, SPY below today's open, call wall above "
+                 f"spot -> sell the wall call, buy ${settings.cs_width:g} higher (long leg first). Held to expiry; bought "
+                 f"back at the flatten time only if SPY is within ${settings.cs_close_buffer:g} of the short strike. "
+                 "Backtest 2026: +$729 / +$625 per spread (Jan 2-Jun 3 / Jun 4-Dec 15), ~90% win.")
+        cs_capital = cc[1].number_input("Credit spread sleeve ($)", 0.0, 10_000_000.0, float(settings.cs_capital), 1000.0,
+                                        help=f"Size: full loss of all spreads <= {settings.cs_risk_pct:.0%} of the "
+                                             f"sleeve (+ its realized P&L), max {settings.cs_max_qty}.")
         st.subheader("Strategy")
         strat = st.selectbox("Strategy", list(STRATEGIES), index=list(STRATEGIES).index(settings.strategy),
                              format_func=STRATEGIES.get)
@@ -713,7 +724,7 @@ with tab_set:
                 save_control({
                     "broker": broker_choice, "auto_trade": auto_trade, "universe": universe, "news_llm_mode": news_llm,
                     "gex_risk_per_idea": float(gex_risk), "gex_gate_mode": gex_gate, "gex_flip_rules": gex_flip,
-                    "gex_confirm_rules": gex_confirm, "gex_broker": bool(gex_broker), "gex_broker_stocks": bool(gex_broker_stocks), "gex_stocks_live": bool(gex_stocks_live), "gex_live_reserve": float(gex_live_reserve), "debate_mode": debate_mode,
+                    "gex_confirm_rules": gex_confirm, "gex_broker": bool(gex_broker), "gex_broker_stocks": bool(gex_broker_stocks), "gex_stocks_live": bool(gex_stocks_live), "gex_live_reserve": float(gex_live_reserve), "cs_broker": bool(cs_broker), "cs_capital": float(cs_capital), "debate_mode": debate_mode,
                     "vol_debate_mode": vol_mode, "vol_capital": float(vol_cap),
                     "starting_capital": float(start_cap), "stock_capital": float(stock_cap),
                     "reserve_capital": float(reserve_cap),
