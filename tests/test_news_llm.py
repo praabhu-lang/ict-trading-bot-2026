@@ -19,7 +19,7 @@ class StubLLM(NvidiaLLM):
 
 
 def agent(llm, results):
-    a = NewsAgent(api_key="tavily", llm=llm)
+    a = NewsAgent(api_key="tavily", llm=llm, massive_key="")   # Tavily path only
     a._search = lambda query: results
     return a
 
@@ -123,3 +123,58 @@ def test_ask_json_never_waits_past_the_deadline():
     assert 30 < llm.timeouts[0] <= 40                                        # capped by the time left
     late = SeqLLM('{"a": 1}')
     assert late.ask_json("p", "judge", deadline=_t.monotonic() + 5) is None and late.timeouts == []
+
+
+class FakeResp:
+    def __init__(self, status, body):
+        self.status_code, self._body, self.text = status, body, str(body)
+
+    def json(self):
+        return self._body
+
+
+class FakeHttp:
+    def __init__(self, resp):
+        self.resp, self.calls = resp, []
+
+    def get(self, url, timeout=None, params=None):
+        self.calls.append(params)
+        return self.resp
+
+
+MASSIVE = {"status": "OK", "results": [
+    {"title": "NVDA faces SEC investigation over sales", "article_url": "https://x/1", "description": "Probe.",
+     "insights": [{"ticker": "NVDA", "sentiment": "negative"}, {"ticker": "AMD", "sentiment": "positive"}]},
+    {"title": "Chips rally", "article_url": "https://x/2", "description": "Up.", "insights": []}]}
+
+
+def test_massive_news_is_used_first_and_feeds_the_block_keywords():
+    http = FakeHttp(FakeResp(200, MASSIVE))
+    a = NewsAgent(api_key="", massive_key="k", llm=StubLLM(fail=True), http=http)
+    a._search = lambda q: (_ for _ in ()).throw(AssertionError("Tavily must not be called"))
+    r = a.check("NVDA")
+    assert r.blocked and "sec investigation" in r.reason
+    assert http.calls[0]["ticker"] == "NVDA" and http.calls[0]["apiKey"] == "k"
+    assert "NVDA: negative" in a._massive("NVDA")[0]["content"]           # only this ticker's sentiment
+
+
+def test_massive_failure_falls_back_to_tavily_and_market_uses_spy():
+    http = FakeHttp(FakeResp(429, {"status": "ERROR"}))
+    a = NewsAgent(api_key="tavily", massive_key="k", llm=StubLLM(fail=True), http=http)
+    a._search = lambda q: [{"title": "Calm day", "content": ""}]
+    r = a.market_shock()
+    assert r.ok and r.headlines[0]["title"] == "Calm day" and http.calls[0]["ticker"] == "SPY"
+    none = NewsAgent(api_key="", massive_key="", llm=StubLLM(fail=True))
+    assert none.check("AAPL").ok is None
+
+
+def test_rate_limit_waits_for_a_slot_and_gives_up_past_max_wait():
+    from src.agents.news_agent import _RateLimit
+
+    t = [0.0]
+    slept = []
+    rl = _RateLimit(2, per=60, sleep=lambda s: (slept.append(s), t.__setitem__(0, t[0] + s)), clock=lambda: t[0])
+    assert rl.acquire() and rl.acquire()
+    assert rl.acquire(max_wait=65) and 60 <= slept[-1] <= 61                # third call waits out the minute
+    assert rl.acquire(max_wait=1)                                          # window holds 1 of 2
+    assert rl.acquire(max_wait=1) is False
