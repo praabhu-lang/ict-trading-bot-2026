@@ -377,6 +377,18 @@ def test_gex_broker_stocks_sends_single_stock_flip_rejection_puts_only(ledger, m
     engine.s.gex_broker_stock_max_premium = 300.0
     assert engine._gex_broker_enter(amd, at(10, 40), stock=True) is True
 
+    engine.s.gex_broker_stock_max_open = engine.s.gex_broker_stock_max_per_day = 10
+    seen = {}                                                          # entry chases the ask, capped by the premium cap
+    real_buy = engine.execution.buy_option
+    monkeypatch.setattr(engine.execution, "buy_option", lambda *a, **k: seen.update(k) or real_buy(*a, **k))
+    ask = engine._option_bid_ask(amd.contract)[1]
+    assert engine._gex_broker_enter(gp.replace(idea, ticker="TSLA"), at(10, 50), stock=True) is True
+    assert seen["chase_rounds"] == 3 and seen["requote"] is not None
+    assert seen["max_chase_pct"] == pytest.approx(min(0.10, 300.0 / (ask * 100) - 1))
+    engine.s.gex_broker_stock_max_premium = ask * 100 * 1.04           # cap 4% above the ask: chase only 4%
+    assert engine._gex_broker_enter(gp.replace(idea, ticker="META"), at(10, 55), stock=True) is True
+    assert seen["max_chase_pct"] == pytest.approx(0.04)
+
 
 def test_gex_broker_stocks_respects_max_open(ledger, monkeypatch):
     from tests.test_engine import S

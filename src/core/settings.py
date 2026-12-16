@@ -225,6 +225,8 @@ class Settings:
     gex_confirm_rules: str = "shadow"    # off | shadow | enforce - 2 closes past the flip + SPY/QQQ/SPX agree (gex_plan)
     gex_broker: bool = False             # send gex_plan.broker_filter ideas to the (paper) broker, booked in the ledger
     gex_broker_qty: int = 1
+    gex_broker_chase_pct: float = 0.10   # entry ladder unfilled: chase the live ask up to +10% over the quoted ask
+    gex_broker_chase_rounds: int = 3     # (never past the premium cap / reserve room); 0 rounds = never above the ask
     # Single-stock "Rejected at gamma flip" puts to the (paper) broker (gex_plan.stock_broker_filter), 1 contract.
     gex_broker_stocks: bool = True       # on 2026-12-14 at the user's request (+12.2R / 43 paper ideas)
     gex_broker_stock_max_premium: float = 300.0   # 1 contract costing more is skipped (premium = the max loss)
@@ -297,6 +299,8 @@ class Settings:
         "gex_risk_per_idea": (10.0, 5_000.0),
         "gex_broker_stock_max_premium": (50.0, 2_000.0),
         "gex_broker_stock_max_open": (0, 10),
+        "gex_broker_chase_pct": (0.0, 0.25),
+        "gex_broker_chase_rounds": (0, 10),
         "gex_broker_stock_max_per_day": (0, 20),
         "debate_max_per_scan": (0, 10),
         "debate_capital": (0.0, 1_000_000.0),

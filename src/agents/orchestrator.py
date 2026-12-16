@@ -1679,7 +1679,11 @@ class TradingEngine:
             return False
         if not self.ledger.alert_once(f"gex_broker:{d.isoformat()}:{idea.ticker}"):
             return False
-        fill = self.execution.buy_option(idea.contract, qty, bid, ask)
+        # Chase a market that runs away, but never past the premium cap or the reserve room.
+        budget = min(room, s.gex_broker_stock_max_premium) if stock else room
+        chase = max(0.0, min(s.gex_broker_chase_pct, budget / (ask * 100 * qty) - 1))
+        fill = self.execution.buy_option(idea.contract, qty, bid, ask, requote=self._option_bid_ask,
+                                         max_chase_pct=chase, chase_rounds=s.gex_broker_chase_rounds)
         if not fill.filled:
             self._error(f"GEX entry {idea.contract} did not fill", RuntimeError("no fill"))
             return False
