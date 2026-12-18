@@ -1234,7 +1234,7 @@ class TradingEngine:
         if ok is None:
             return
         sig["confirm"] = "RED" if ok else "GREEN"
-        confirm_books = [b for b in qf.BOOKS if b.endswith("_confirm")]
+        confirm_books = [b for b in qf.BOOKS if b.endswith("_confirm") and b not in self.s.qf_books_off]
         if not ok:
             sig["books"].update({b: "skipped: next candle green" for b in confirm_books})
             return
@@ -2213,6 +2213,8 @@ class TradingEngine:
         today = now.date().isoformat()
         if idea.status != "ACTIVE" or idea.setup in self.s.gex_paper_off or any(r["ticker"] == idea.ticker for r in book):
             return
+        if idea.ticker not in NOT_STOCKS and not any(idea.setup.startswith(x) for x in self.s.gex_stock_setups):
+            return                                              # single stocks: only the setups that held up
         if not self.ledger.alert_once(f"{key}:{today}:{idea.ticker}:{idea.setup}"):
             return
         snap = gl.snapshot(idea, p, now.astimezone(ET))

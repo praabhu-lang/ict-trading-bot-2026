@@ -10,7 +10,7 @@ from src.core.clock import ET, FixedClock
 from src.core.settings import Settings
 
 # The book is off by default since 2026-12-14; these tests still exercise it.
-BS = functools.partial(Settings, qf_now_books=True)
+BS = functools.partial(Settings, qf_now_books=True, qf_books_off=[])
 from src.data.models import occ_symbol
 from src.strategy import qqq_fade as qf
 from src.strategy.gex import GexResult
@@ -230,3 +230,11 @@ def test_bars_fetched_before_the_bar_settles_are_not_cached():
     md.bars("QQQ", at(11, 20, 35))                                   # settled: refetch, then cache
     md.bars("QQQ", at(11, 21, 5))
     assert len(calls) == 2
+
+
+def test_flat_confirm_is_off_by_default_scale_confirm_still_runs(ledger):  # noqa: F811
+    eng, *_ = engine_at(ledger, qqq_day(), settings=Settings())
+    eng.qqq_fade_paper(at(11, 20, 30))
+    eng.qqq_fade_paper(at(11, 25, 30))
+    b = books(ledger)
+    assert b.get("scale_confirm") and not b.get("flat_confirm") and not b.get("flat_now")

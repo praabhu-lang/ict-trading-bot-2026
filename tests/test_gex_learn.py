@@ -498,3 +498,25 @@ def test_open_live_trade_does_not_move_the_main_engine_to_live(ledger):
     ledger.open_trade(trade_date=TODAY.isoformat(), broker="alpaca_live", underlying="NVDA", symbol="X",
                       asset_class="option", direction="bear", qty=1, entry_price=1.0, notes="gex_idea|x")
     assert _effective_broker_name(S(), ledger) == "alpaca_paper"
+
+
+def test_single_stocks_track_only_rejected_at_flip_index_keeps_all(ledger):
+    """2026-12-18: single stocks paper-track only "Rejected at gamma flip*"; SPY/QQQ/SPX keep every setup."""
+    from src.core.settings import Settings
+    from tests.test_engine import S
+    from tests.test_gex_plan import prof
+    from src.strategy import gex_plan as gp
+
+    assert Settings().gex_stock_setups == ["Rejected at gamma flip"]
+    engine, _, _ = make_engine(ledger, at(10, 35), settings=S(gex_paper_off=[]))
+    chain = engine.market.chain("SPY", TODAY)
+    o = next(x for x in chain.options if x.put_call == "P" and x.bid > 0)
+    p = prof()
+    book = []
+    for tk, setup in (("SPY", "Call-wall fade (positive gamma)"), ("AAPL", "Call-wall fade (positive gamma)"),
+                      ("MSFT", "Rejected at gamma flip (negative gamma)"),
+                      ("NVDA", "Rejected at gamma flip, confirmed (negative gamma)")):
+        idea = gp.Idea(tk, "ACTIVE", side="PUT", setup=setup, level=p.spot + 0.1, stop=p.spot + 1.0,
+                       target=p.spot - 1.0, contract=o.symbol, mid=1.0, ask=1.05, delta=-0.4, grade="A", rate=80)
+        engine._gex_open(idea, p, at(10, 35), book, {}, "t")
+    assert {r["ticker"] for r in book} == {"SPY", "MSFT", "NVDA"}

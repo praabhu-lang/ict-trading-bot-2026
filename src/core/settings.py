@@ -211,6 +211,7 @@ class Settings:
     qf_flat_qty: int = 6                 # puts in the two flat books (the scale-in books build up to 1+2+3)
     qf_require_pos_gamma: bool = True    # only above the 0DTE zero-gamma level (gexbot, else Schwab); skip when unknown
     qf_fee: float = 0.65                 # $ per contract per side
+    qf_books_off: list[str] = field(default_factory=lambda: ["flat_confirm"])  # 2026-12-18: -$329 over 6, -$1,132 since Dec 15
     qf_now_books: bool = False           # flat_now / scale_now: off 2026-12-14, negative since Jun 4; the confirm
                                          # books (flat +$803, scale +$515) keep running
 
@@ -252,6 +253,9 @@ class Settings:
     # -10.1R, momentum below flip negative. Paper books only: the gex_broker slice is unchanged.
     gex_paper_off: list[str] = field(default_factory=lambda: [
         "Put-wall bounce (positive gamma)", "Gamma-flip reclaim", "Momentum below flip (negative gamma)"])
+    # Single stocks paper-track only setups starting with one of these (2026-12-18 review, Oct 19-Dec 16: stocks
+    # -19.5R over 234 ideas, but "Rejected at gamma flip" +13.2R over 43). SPY/QQQ/SPX/XSP/IWM/DIA keep every setup.
+    gex_stock_setups: list[str] = field(default_factory=lambda: ["Rejected at gamma flip"])
     # --- Trade debate (src/agents/debate.py): scanner -> bull agent / bear agent -> judge, PAPER book only ---
     debate_mode: str = "off"             # off | paper | broker. Off 2026-12-14: judge TRADE calls 0/3, debate_log -$236
     debate_capital: float = 5_000.0      # broker sleeve; notional per trade <= (this + its realized P&L) / debate_max_open
