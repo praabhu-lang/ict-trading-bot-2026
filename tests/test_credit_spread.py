@@ -143,3 +143,85 @@ def test_paper_only_and_off_switch(ledger):
     engine.gex_ideas(at(10, 5), scan=True)
     assert not broker.submitted
 
+
+
+# ---------------------------------------------------------------- late rule: 15:15 ATM / +3, 1 a day
+from src.brokers.base import Position  # noqa: E402
+
+
+def test_late_window_and_atm_pick():
+    assert cs.late_slot(at(15, 15)) and cs.late_slot(at(15, 24)) and not cs.late_slot(at(15, 25))
+    assert not cs.late_slot(at(15, 14))
+    sp = cs.pick_atm(make_chain(100.1), 100.1, 3.0, TODAY)
+    assert (sp.short_k, sp.long_k) == (100.0, 103.0)
+    assert cs.pick_atm(make_chain(100.1), 104.0, 3.0, TODAY) is None     # 107 not listed
+
+
+def _late(ledger, monkeypatch, spot=100.1):
+    engine, broker, notifier = make_engine(ledger, at(15, 16), settings=S(cs_late=True))
+    chain = make_chain(100.1)
+    sp = cs.pick_atm(chain, spot, 3.0, TODAY)
+    engine.market.option_quotes = {sp.short: (0.60, 0.62), sp.long: (0.10, 0.12)}
+    broker.quotes.update(engine.market.option_quotes)
+    monkeypatch.setattr(engine.market, "chain", lambda *a, **k: chain)
+    monkeypatch.setattr(engine, "_spy_now", lambda now, br: spot)
+    engine.status = {"errors": []}
+    return engine, broker, notifier, sp
+
+
+def test_late_entry_books_one_late_spread_a_day(ledger, monkeypatch):
+    engine, broker, notifier, sp = _late(ledger, monkeypatch)
+    assert engine.cs_late(at(15, 10)) is False and not broker.submitted    # before the window
+    assert engine.cs_late(at(15, 16)) is True
+    legs = [(o["symbol"], o["side"]) for o in broker.submitted]
+    assert legs[0] == (sp.long, "buy") and legs[-1] == (sp.short, "sell")
+    t = ledger.open_trades()[0]
+    assert cs.is_late(t) and t["qty"] == 1 and cs.parse(t["notes"])["width"] == 3.0
+    assert engine.cs_late(at(15, 18)) is False                            # one a day
+    assert any("late call credit spread" in s for s in notifier.sent)
+
+
+def test_late_buys_back_only_at_or_above_the_short_strike(ledger, monkeypatch):
+    engine, broker, _, sp = _late(ledger, monkeypatch)
+    engine.cs_late(at(15, 16))
+    t = ledger.open_trades()[0]
+    monkeypatch.setattr(engine, "_spy_now", lambda now, br: 99.9)        # below 100: left to expire
+    engine.manage_exits(at(15, 46))
+    assert ledger.open_trades() and len(broker.submitted) == 2
+    monkeypatch.setattr(engine, "_spy_now", lambda now, br: 100.05)      # at/above 100 later on: bought back
+    engine.manage_exits(at(15, 52))
+    assert ledger.trade(t["id"])["exit_reason"] == "NEAR_STRIKE_CLOSE"
+    assert broker.submitted[2]["symbol"] == sp.short and broker.submitted[2]["side"] == "buy"
+
+
+def test_assignment_between_the_strikes_is_covered_at_the_next_open(ledger, monkeypatch):
+    engine, broker, notifier, sp = _late(ledger, monkeypatch)
+    engine.cs_late(at(15, 16))
+    t = ledger.open_trades()[0]
+    # overnight: SPY closed 101.0, between 100 and 103 -> short call assigned, long expired
+    broker.pos.clear()
+    broker.pos["SPY"] = Position("SPY", -100, 100.0, 101.0, 0.0, "stock")
+    broker.quotes["SPY"] = (101.4, 101.5)
+    closes = pd.DataFrame({"close": [101.0]}, index=[pd.Timestamp(at(15, 55))])
+    monkeypatch.setattr(engine.market, "bars", lambda sym, now, days=6: closes)
+    engine.clock.now = lambda: at(9, 31) + timedelta(days=1)
+    engine.reconcile()                                                    # settles the spread, queues the cover
+    row = ledger.trade(t["id"])
+    assert row["status"] == "CLOSED" and row["exit_price"] == pytest.approx(1.0)
+    assert ledger.get_kv("cs_assign_pending")[0]["qty"] == 100
+    assert not engine.status.get("unmanaged_positions")                   # not flagged as an accidental short
+    engine.reconcile()                                                    # next cycle: buys the 100 shares back
+    assert "SPY" not in broker.pos and not ledger.get_kv("cs_assign_pending")
+    cover = [x for x in ledger.trades() if (x["notes"] or "").startswith(cs.ASSIGN_TAG)][0]
+    assert cover["status"] == "CLOSED" and cover["qty"] == 100
+    assert cover["realized_pnl"] == pytest.approx((101.0 - 101.5) * 100)   # short at the close, covered at the ask
+    assert any("assigned SPY" in s for s in notifier.sent)
+
+
+def test_late_rule_paper_only_and_off_switch(ledger, monkeypatch):
+    engine, broker, _, _ = _late(ledger, monkeypatch)
+    broker.is_paper = False
+    assert engine.cs_late(at(15, 16)) is False and not broker.submitted
+    engine, broker, _, _ = _late(ledger, monkeypatch)
+    engine.s = replace(engine.s, cs_late=False)
+    assert engine.cs_late(at(15, 16)) is False and not broker.submitted

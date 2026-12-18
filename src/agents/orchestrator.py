@@ -18,7 +18,7 @@ import logging
 import time
 import traceback
 from dataclasses import asdict
-from datetime import datetime, time as dtime, timedelta
+from datetime import date, datetime, time as dtime, timedelta
 
 from ..alerts.notifier import Notifier, table
 from ..brokers.base import Broker
@@ -118,7 +118,7 @@ class TradingEngine:
                 self.status[key] = previous[key]
         for step in (self.reconcile, lambda: self.manage_exits(now), lambda: self.fomc_paper(now),
                      lambda: self.last45_paper(now), lambda: self.qqq_fade_paper(now),
-                     lambda: self.vrz_paper_manage(now), lambda: self.gex_ideas(now, scan),
+                     lambda: self.vrz_paper_manage(now), lambda: self.gex_ideas(now, scan), lambda: self.cs_late(now),
                      lambda: self.vol_debate_trade(now, scan)):
             try:
                 step()
@@ -179,6 +179,8 @@ class TradingEngine:
 
     def _reconcile_on(self, broker: Broker, trades: list[dict]) -> None:
         live = not broker.is_paper and broker is not self.broker
+        if broker.is_paper and broker is self.broker:
+            self._cs_cover_assigned(broker)
         positions = {p.symbol: p for p in broker.positions()}
         managed = set()
         for t in trades:
@@ -205,6 +207,8 @@ class TradingEngine:
                 exit_price, reason = self._outside_close(t, broker)
             pnl = self.ledger.close_trade(t["id"], exit_price, reason, 100.0 if t["asset_class"] == "option" else 1.0)
             self._trade_closed_email(t, exit_price, reason, pnl)
+        if broker.is_paper and (self.ledger.get_kv("cs_assign_pending") or []):
+            managed.add("SPY")                                  # assigned from a spread; covered at the open
         foreign = [p for p in positions.values() if p.symbol not in managed]
         if live:   # the live account may hold the user's own long stock: only flag shorts and options there
             foreign = [p for p in foreign if p.qty < 0 or p.asset_class == "option"]
@@ -228,6 +232,58 @@ class TradingEngine:
                 f"<ul>{rows}</ul>",
                 dedupe_key=f"unmanaged:{broker.name}:{today}:{','.join(sorted(unmanaged))}",
             )
+
+    def _cs_cover_assigned(self, broker: Broker) -> None:
+        """SPY shares assigned from a credit spread's short call (queued in kv cs_assign_pending at settlement):
+        during market hours buy back up to that many short SPY shares at market and book them as their own ledger
+        row (short from the settlement close, covered at the fill). Gives up with an alert after 2 sessions."""
+        pending = self.ledger.get_kv("cs_assign_pending") or []
+        if not pending:
+            return
+        now = self.clock.now()
+        d = now.date()
+        if not is_trading_day(d) or not (market_open_dt(d) <= now < market_close_dt(d)):
+            return
+        keep = []
+        for job in pending:
+            short = -min(0.0, next((p.qty for p in broker.positions() if p.symbol == "SPY"), 0.0))
+            q = int(min(job["qty"], short))
+            if q <= 0:
+                if (d - date.fromisoformat(job["since"])).days >= 4:
+                    self._error(f"credit spread #{job['trade_id']}: no assigned SPY short found since {job['since']}",
+                                RuntimeError("check the paper account; stopped looking"))
+                else:
+                    keep.append(job)
+                continue
+            try:
+                oid = broker.submit_market("SPY", q, "buy")
+                st_ = broker.get_order(oid)
+                waited = 0.0
+                while not st_.is_final and waited < 60:
+                    self.execution.sleep(2)
+                    waited += 2
+                    st_ = broker.get_order(oid)
+            except Exception as exc:  # noqa: BLE001 - retried next cycle
+                self._error(f"cover of assigned SPY ({q} sh) failed", exc)
+                keep.append(job)
+                continue
+            if not st_.filled_qty:
+                keep.append(job)
+                continue
+            row = self.ledger.open_trade(
+                trade_date=d.isoformat(), broker=broker.name, underlying="SPY", symbol="SPY", asset_class="stock",
+                direction="bear", qty=float(st_.filled_qty), entry_price=float(job["settle"]), signal_score=0,
+                entry_order_id=oid, notes=f"{cs.ASSIGN_TAG}|from={job['trade_id']}|exp={job['exp']}")
+            pnl = self.ledger.close_trade(row, float(st_.filled_avg_price), "ASSIGNED_COVERED", 1.0)
+            self.notifier.send(
+                f"{'✅' if pnl >= 0 else '🔻'} Covered {st_.filled_qty:g} assigned SPY @ {st_.filled_avg_price:.2f} "
+                f"(paper) P&L {pnl:+,.2f}",
+                f"<p>The short call of credit spread #{job['trade_id']} was assigned at the {job['exp']} close "
+                f"(SPY {job['settle']:.2f}). Overnight move on the short shares: {pnl:+,.2f}.</p>",
+                dedupe_key=f"cs_cover:{job['trade_id']}")
+            if st_.filled_qty < job["qty"] and short > st_.filled_qty:
+                keep.append({**job, "qty": int(job["qty"] - st_.filled_qty)})
+        self.ledger.set_kv("cs_assign_pending", keep)
 
     def _outside_close(self, t: dict, broker: Broker | None = None) -> tuple[float, str]:
         """Exit price for a ledger trade that is gone at the broker with no filled bot order: look for any closing
@@ -1898,12 +1954,30 @@ class TradingEngine:
             self._cs_log({**entry, "why": news_block or f"reserve room {room:,.0f}"})
             return False
 
+        done = self._cs_execute(sp, n, lq, entry, d, f"|net_gex={p.gex.net_gex:.3g}")
+        if done is None:
+            return False
+        sold, net = done
+        risk = (sp.width - net) * 100 * sold
+        self.notifier.send(
+            f"🚀 OPENED SPY {sp.short_k:g}/{sp.long_k:g} call credit spread x{sold} @ {net:.2f} credit (paper)",
+            table([{"Short call": sp.short, "Long call": sp.long, "Qty": sold, "Credit": net, "Max loss $": round(risk),
+                    "SPY": p.spot, "Open": today_open, "Call wall": p.gex.call_wall, "Net GEX": f"{p.gex.net_gex:.3g}",
+                    "Broker": f"{self.broker.name} (paper)"}])
+            + f"<p>Rule: negative gamma + SPY below its open, short at the 0DTE call wall. Held to expiry; bought back "
+              f"at the flatten time only if SPY is within ${s.cs_close_buffer:g} of {sp.short_k:g}.</p>",
+        )
+        return True
+
+    def _cs_execute(self, sp, n: int, lq: tuple, entry: dict, d, extra_notes: str) -> tuple[int, float] | None:
+        """Legged entry on the paper account: buy the long call, then sell the short call sized to the long calls
+        actually held (unpaired longs are sold back). Books one ledger row; returns (spreads, net credit) or None."""
         lf = self.execution.buy_option(sp.long, n, lq[0], lq[1], requote=self._option_bid_ask, max_chase_pct=0.10,
                                        chase_rounds=3)
         if not lf.filled:
             self._cs_log({**entry, "why": "long leg did not fill"})
             self._error(f"credit spread long leg {sp.long} did not fill", RuntimeError("no fill"))
-            return False
+            return None
         held = {x.symbol: x.qty for x in self.broker.positions()}.get(sp.long, 0)
         k = int(min(lf.qty, held))                              # sell only against long calls actually held
         sq = self._option_bid_ask(sp.short)
@@ -1916,23 +1990,70 @@ class TradingEngine:
                         RuntimeError("the unpaired long calls were sold back"))
         if sold <= 0:
             self._cs_log({**entry, "why": "short leg did not fill"})
-            return False
+            return None
         net = round(sf.avg_price - lf.avg_price, 2)
         self.ledger.open_trade(
             trade_date=d.isoformat(), broker=self.broker.name, underlying="SPY", symbol=sp.short, asset_class="option",
             direction="bear", qty=sold, entry_price=net, underlying_stop=sp.short_k, signal_score=0,
             entry_order_id=sf.order_ids[-1], exit_order_ids=lf.order_ids,
-            notes=cs.notes(sp, f"|long_px={lf.avg_price:g}|short_px={sf.avg_price:g}|net_gex={p.gex.net_gex:.3g}"),
+            notes=cs.notes(sp, f"|long_px={lf.avg_price:g}|short_px={sf.avg_price:g}{extra_notes}"),
         )
         self._cs_log({**entry, "why": "", "filled": sold, "credit": net})
+        return sold, net
+
+    def cs_late(self, now: datetime) -> bool:
+        """Late rule (strategy/credit_spread.py): 15:15-15:25 ET, sell the 0DTE SPY call nearest spot and buy the one
+        cs_late_width higher, on the PAPER account only, once a day."""
+        s, d = self.s, now.date()
+        if not (s.cs_late and s.auto_trade and self.broker is not None and self.broker.is_paper
+                and is_trading_day(d) and cs.late_slot(now)):
+            return False
+        if any(cs.is_late(t) for t in self.ledger.trades_on(d)):
+            return False                                        # one a day
+        if not self.ledger.alert_once(f"cs_late:{d.isoformat()}:{now.astimezone(ET):%H%M}"):
+            return False                                        # one try per minute
+        entry = {"date": d.isoformat(), "rule": "late", "ts": now.isoformat(timespec="seconds")}
+        spot = self._spy_now(now, self.broker)
+        if spot is None:
+            self._cs_log({**entry, "why": "no SPY price"})
+            return False
+        sp = cs.pick_atm(self.market.chain("SPY", d, max_dte=1), spot, s.cs_late_width, d)
+        entry.update(spot=spot)
+        why = "" if sp else f"no 0DTE calls near {spot:.2f} / +{s.cs_late_width:g}"
+        why = why or self._news_block() or ""
+        if why:
+            self._cs_log({**entry, "why": why})
+            return False
+        sq, lq = self._option_bid_ask(sp.short), self._option_bid_ask(sp.long)
+        credit = cs.est_credit(sq, lq)
+        mine = [t for t in self.ledger.trades(limit=5000) if cs.is_cs(t)]
+        sleeve = s.cs_capital + sum(float(t["realized_pnl"] or 0) for t in mine if t["status"] == "CLOSED")
+        n = cs.qty(sleeve, s.cs_risk_pct, sp.width, credit, s.cs_late_qty)
+        entry.update(short=sp.short, long=sp.long, est_credit=credit, qty=n)
+        if credit < s.cs_min_credit or n < 1:
+            self._cs_log({**entry, "why": f"credit {credit:.2f} / qty {n}"})
+            return False
+        try:
+            room = reserve_room(s, self.broker.account().equity, self.broker.positions())
+        except Exception as exc:  # noqa: BLE001 - cannot verify the reserve: do not trade
+            self._error("late credit spread reserve check failed", exc)
+            return False
+        if sp.width * 100 * n > room:
+            self._cs_log({**entry, "why": f"reserve room {room:,.0f}"})
+            return False
+        done = self._cs_execute(sp, n, lq, entry, d, "|rule=late")
+        if done is None:
+            return False
+        sold, net = done
         risk = (sp.width - net) * 100 * sold
         self.notifier.send(
-            f"🚀 OPENED SPY {sp.short_k:g}/{sp.long_k:g} call credit spread x{sold} @ {net:.2f} credit (paper)",
+            f"🚀 OPENED SPY {sp.short_k:g}/{sp.long_k:g} late call credit spread x{sold} @ {net:.2f} credit (paper)",
             table([{"Short call": sp.short, "Long call": sp.long, "Qty": sold, "Credit": net, "Max loss $": round(risk),
-                    "SPY": p.spot, "Open": today_open, "Call wall": p.gex.call_wall, "Net GEX": f"{p.gex.net_gex:.3g}",
-                    "Broker": f"{self.broker.name} (paper)"}])
-            + f"<p>Rule: negative gamma + SPY below its open, short at the 0DTE call wall. Held to expiry; bought back "
-              f"at the flatten time only if SPY is within ${s.cs_close_buffer:g} of {sp.short_k:g}.</p>",
+                    "SPY": round(spot, 2), "Broker": f"{self.broker.name} (paper)"}])
+            + f"<p>Late rule: 15:15 ATM call spread. From the flatten time it is bought back only if SPY is at or above "
+              f"{sp.short_k:g} (minus ${s.cs_late_close_buffer:g}); otherwise it expires. If SPY closes between "
+              f"{sp.short_k:g} and {sp.long_k:g} the short call is assigned (short {100 * sold} SPY) and the engine "
+              f"buys those shares back at the next open.</p>",
         )
         return True
 
@@ -1956,10 +2077,11 @@ class TradingEngine:
             if now < flatten_at or f.get("exp", now.date()) > now.date():
                 return
             spot = self._spy_now(now, br)
-            if spot is not None and spot < f["short_k"] - self.s.cs_close_buffer:
+            buf = self.s.cs_late_close_buffer if f.get("rule") == "late" else self.s.cs_close_buffer
+            if spot is not None and spot < f["short_k"] - buf:
                 if self.ledger.alert_once(f"cs_hold:{t['id']}"):
                     self.ledger.log("INFO", f"Credit spread {t['symbol']}: SPY {spot:.2f} < {f['short_k']:g} - "
-                                            f"{self.s.cs_close_buffer:g}, left to expire")
+                                            f"{buf:g}, left to expire")
                 return
         self._cs_close(t, f, force_reason or "NEAR_STRIKE_CLOSE", br, ex)
 
@@ -1986,6 +2108,9 @@ class TradingEngine:
         f = cs.parse(t["notes"])
         today = self.clock.now().date()
         if t["symbol"] in positions:
+            if f["exp"] < today and self.ledger.alert_once(f"cs_expired_listed:{t['id']}:{today.isoformat()}"):
+                self._error(f"credit spread {t['symbol']} expired {f['exp']} but is still listed at the broker",
+                            RuntimeError("expiry not processed yet - check the paper account"))
             if f.get("long") not in positions:
                 self._error(f"credit spread {t['symbol']}: the long call {f.get('long')} is gone - the short is naked",
                             RuntimeError("check the paper account now"))
@@ -2004,6 +2129,12 @@ class TradingEngine:
             reason = "EXPIRED" if value == 0 else f"EXPIRED_ITM (SPY {settle:.2f} - check for assignment)"
             pnl = self.ledger.close_trade(t["id"], value, reason, 100.0)
             self._trade_closed_email(t, value, reason, pnl)
+            if 0 < value < f["width"] and self.s.cs_cover_assigned:
+                # SPY closed between the strikes: the short call is assigned (short shares), the long expired
+                pending = self.ledger.get_kv("cs_assign_pending") or []
+                pending.append({"trade_id": t["id"], "qty": int(round(float(t["qty"]) * 100)), "settle": settle,
+                                "exp": f["exp"].isoformat(), "since": today.isoformat()})
+                self.ledger.set_kv("cs_assign_pending", pending)
             return
         opened = datetime.fromisoformat(t["opened_at"])
         try:

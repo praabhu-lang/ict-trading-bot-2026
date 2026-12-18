@@ -240,6 +240,12 @@ class Settings:
     cs_max_qty: int = 10
     cs_min_credit: float = 0.05
     cs_close_buffer: float = 1.0         # at the flatten time buy it back if SPY >= short strike - this; else expire
+    # Late rule (Dec 18 2026, user's request): 15:15 ATM / +$3 0DTE call spread, 1 a day, PAPER account only.
+    cs_late: bool = True
+    cs_late_width: float = 3.0
+    cs_late_qty: int = 1
+    cs_late_close_buffer: float = 0.0    # from the flatten time on: buy back if SPY >= short strike - this
+    cs_cover_assigned: bool = True       # buy back SPY shares assigned from a spread's short call at the next open
     gex_stocks_live: bool = False        # the single-stock slice orders go to the LIVE account (alpaca_live keys +
     gex_live_reserve: float = 0.0        # ALLOW_LIVE_TRADING=true on the job); cash the slice never touches there
     # Setups no longer paper-tracked (2026-12-14 review, Jun 4-Dec 11): put-wall bounce -13.7R over 95, flip reclaim
@@ -319,6 +325,9 @@ class Settings:
         "cs_max_qty": (1, 100),
         "cs_min_credit": (0.01, 2.0),
         "cs_close_buffer": (0.0, 10.0),
+        "cs_late_width": (1.0, 10.0),
+        "cs_late_qty": (1, 10),
+        "cs_late_close_buffer": (0.0, 5.0),
         "debate_max_per_scan": (0, 10),
         "debate_capital": (0.0, 1_000_000.0),
         "debate_risk_per_trade": (10.0, 5_000.0),
