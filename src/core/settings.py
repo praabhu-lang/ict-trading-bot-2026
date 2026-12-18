@@ -215,6 +215,9 @@ class Settings:
     qf_now_books: bool = False           # flat_now / scale_now: off 2026-12-14, negative since Jun 4; the confirm
                                          # books (flat +$803, scale +$515) keep running
 
+    # --- Top-20 confluence options book, PAPER ONLY (src/strategy/top20.py; Dec 18 2026, user's request) ---
+    top20_paper: bool = True
+
     # --- VRZ universe scan as PAPER trades while first_candle is the strategy (simulated stock trades) ---
     vrz_paper: bool = False              # off 2026-12-14: -$353 over 20 since Jun 4 (paper review)
 

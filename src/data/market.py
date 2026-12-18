@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dtime, timedelta
 
 import pandas as pd
 
@@ -114,6 +114,30 @@ class MarketData:
         value = fn()
         self._cache[key] = (time.time(), value)
         return value
+
+    def premarket_range(self, symbol: str, d) -> tuple[float | None, float | None]:
+        """(high, low) of the 04:00-09:30 ET pre-market from Alpaca 5-min bars: SIP (free once 15 min old), else IEX.
+        (None, None) when unavailable. Cached for the day."""
+        def fetch():
+            if self.alpaca is None:
+                return None, None
+            from alpaca.data.enums import Adjustment, DataFeed
+            from alpaca.data.requests import StockBarsRequest
+            from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+            a = datetime.combine(d, dtime(4, 0), ET)
+            b = datetime.combine(d, dtime(9, 30), ET)
+            for feed in ("sip", "iex"):
+                try:
+                    df = self.alpaca.client.get_stock_bars(StockBarsRequest(
+                        symbol_or_symbols=symbol, timeframe=TimeFrame(5, TimeFrameUnit.Minute), start=a, end=b,
+                        feed=DataFeed(feed), adjustment=Adjustment.RAW)).df
+                except Exception as exc:  # noqa: BLE001 - next feed
+                    log.info("pre-market bars %s (%s): %s", symbol, feed, exc)
+                    continue
+                if not df.empty:
+                    return float(df["high"].max()), float(df["low"].min())
+            return None, None
+        return self._cached(("premarket", symbol, d), 86400, fetch)
 
     def daily_closes(self, symbol: str, now: datetime, sessions: int = 30) -> pd.Series:
         """Regular-session close of each of the last `sessions` completed days (cached for the day)."""

@@ -34,6 +34,7 @@ from ..strategy.gex_plan import BROKER_TAG as GEX_TAG, NOT_STOCKS
 from ..strategy import fomc_react as fr
 from ..strategy import last45 as l45
 from ..strategy import qqq_fade as qf
+from ..strategy import top20 as t20
 from ..strategy.indicators import day_slice
 from .execution_agent import ExecutionAgent, choose_option
 from .market_analyst import MarketAnalystAgent
@@ -119,6 +120,7 @@ class TradingEngine:
         for step in (self.reconcile, lambda: self.manage_exits(now), lambda: self.fomc_paper(now),
                      lambda: self.last45_paper(now), lambda: self.qqq_fade_paper(now),
                      lambda: self.vrz_paper_manage(now), lambda: self.gex_ideas(now, scan), lambda: self.cs_late(now),
+                     lambda: self.top20_paper(now),
                      lambda: self.vol_debate_trade(now, scan)):
             try:
                 step()
@@ -1455,6 +1457,170 @@ class TradingEngine:
                         "All VRZ paper trades $": total}]) + "<p>Simulated only - no broker orders.</p>",
                 dedupe_key=f"vrz_paper_close:{rec['id']}",
             )
+
+    # ------------------------------------------------------------- top-20 confluence (paper)
+    def top20_paper(self, now: datetime) -> None:
+        """Top-20 confluence options book (src/strategy/top20.py): two simulated books, "base" (the backtest's five
+        votes) and "news" (+ the LLM news vote). Never orders. kv top20:<date> = every ticker's votes and what
+        happened; top20_open = open simulated trades; top20_log = closed ones."""
+        d = now.date()
+        book = self.ledger.get_kv("top20_open") or []
+        if book:
+            keep, closed = [], []
+            for rec in book:
+                (closed if self._t20_manage(rec, now) else keep).append(rec)
+            if closed:
+                self.ledger.set_kv("top20_log", (self.ledger.get_kv("top20_log") or []) + closed)
+                self.ledger.set_kv("top20_open", keep)
+                for rec in closed:
+                    self.ledger.log("INFO", f"TOP20 {rec['book']} {rec['ticker']} {rec['kind']} closed "
+                                            f"{rec['exit_reason']} P&L {rec['pnl']:+,.2f}")
+        if not self.s.top20_paper or not is_trading_day(d):
+            return
+        key = f"top20:{d.isoformat()}"
+        day = self.ledger.get_kv(key)
+        if day is None:
+            if not t20.in_entry_window(now):
+                return
+            # score all tickers once; the base book opens now, news checks follow a few per cycle (the news API
+            # allows 5 a minute and each LLM verdict takes ~10-15 s - a long step would delay exit management)
+            rows = self._t20_evaluate(now)
+            opened = [x for r in rows if r.get("trade_base") for x in [self._t20_open(r, "base", now)] if x]
+            for r in rows:
+                if r.get("trade_base"):
+                    r["result_base"] = "opened" if any(x["ticker"] == r["ticker"] for x in opened) else "no legs/quotes"
+            day = {"date": d.isoformat(), "status": "NEWS", "ts": now.isoformat(timespec="seconds"), "rows": rows}
+            self._t20_add(opened)
+        elif day.get("status") == "NEWS":
+            pending = [r for r in day["rows"] if r.get("news_pending")]
+            late = now.astimezone(ET).time() >= t20.NEWS_DEADLINE
+            opened = []
+            for r in pending[:t20.NEWS_PER_CYCLE] if not late else pending:
+                r["news_pending"] = False
+                if late:
+                    r["result_news"] = "news not checked in time"
+                    continue
+                self._t20_news(r)
+                if r.get("trade_news"):
+                    rec = self._t20_open(r, "news", now)
+                    r["result_news"] = "opened" if rec else "no legs/quotes"
+                    if rec:
+                        opened.append(rec)
+            self._t20_add(opened)
+            if not any(r.get("news_pending") for r in day["rows"]):
+                day["status"] = "DONE"
+                self.ledger.log("INFO", f"TOP20 {d}: base {sum(1 for r in day['rows'] if r.get('result_base') == 'opened')}"
+                                        f", news {sum(1 for r in day['rows'] if r.get('result_news') == 'opened')} "
+                                        f"simulated trades opened")
+        else:
+            return
+        self.ledger.set_kv(key, day)
+
+    def _t20_add(self, recs: list[dict]) -> None:
+        if recs:
+            self.ledger.set_kv("top20_open", (self.ledger.get_kv("top20_open") or []) + recs)
+
+    def _t20_news(self, r: dict) -> None:
+        try:
+            n = self.news.check(r["ticker"])
+        except Exception as exc:  # noqa: BLE001 - no news verdict: the news book skips this ticker
+            r.update(news_why=f"error: {exc}"[:160], trade_news=False)
+            return
+        r["news_llm"] = n.llm
+        r["news_block"] = bool(n.blocked or (n.llm or {}).get("risk") == "block")
+        r["news_why"] = (n.reason or "")[:160]
+        r["news"] = r["base"] + t20.news_vote(n.llm)
+        r["trade_news"] = abs(r["news"]) >= 3 and not r["news_block"]
+
+    def _t20_levels(self, ticker: str, d) -> dict:
+        row = self.ledger.conn.execute(
+            "SELECT gamma_flip, net_gex FROM gex_levels WHERE trade_date=? AND ticker=? ORDER BY ts DESC LIMIT 1",
+            (d.isoformat(), ticker)).fetchone()
+        return {"flip": row[0], "net_gex": row[1]} if row else {"flip": None, "net_gex": None}
+
+    def _t20_evaluate(self, now: datetime) -> list[dict]:
+        d = now.date()
+        try:
+            sb = self.market.bars("SPY", now)
+            sop = t20.opening_bars(sb, d)
+            sc = self.market.daily_closes("SPY", now, sessions=30)
+            spy = {"prev_close": float(sc.iloc[-1]), "prev_sma20": float(sc.iloc[-20:].mean()),
+                   "px": float(sop["close"].iloc[-1]), "open": float(sop["open"].iloc[0])}
+        except Exception as exc:  # noqa: BLE001
+            self._error("top20: SPY data unavailable", exc)
+            return []
+        rows = []
+        for t in t20.TICKERS:
+            r = {"ticker": t}
+            try:
+                op = t20.opening_bars(self.market.bars(t, now), d)
+                if len(op) < 6:
+                    r["why"] = f"{len(op)} opening bars"
+                    rows.append(r)
+                    continue
+                c = self.market.daily_closes(t, now, sessions=30)
+                hi, lo = getattr(self.market, "premarket_range", lambda *_: (None, None))(t, d)
+                lv = self._t20_levels(t, d)
+                px = float(op["close"].iloc[-1])
+                v = t20.votes(px, spy, float(c.iloc[-1]), float(c.iloc[-20:].mean()), hi, lo, lv["flip"], op)
+                base = sum(v.values())
+                r.update(px=px, pm_hi=hi, pm_lo=lo, or_hi=float(op["high"].max()), or_lo=float(op["low"].min()),
+                         **lv, votes=v, base=base)
+                r["trade_base"] = abs(base) >= 3
+                r["news_pending"] = abs(base) >= 2              # the news vote can only matter from here
+            except Exception as exc:  # noqa: BLE001 - one ticker must not stop the rest
+                r["why"] = f"error: {exc}"[:200]
+            rows.append(r)
+        return rows
+
+    def _t20_open(self, r: dict, bk: str, now: datetime) -> dict | None:
+        d = now.date()
+        score = r["base"] if bk == "base" else r["news"]
+        try:
+            plan = t20.pick(self.market.chain(r["ticker"], d, max_dte=10), r["px"], score, r.get("net_gex"), d)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("top20 chain %s: %s", r["ticker"], exc)
+            return None
+        if plan is None:
+            return None
+        legs = []
+        for sym, q, k in plan.legs:
+            bid, ask = self._option_bid_ask(sym)
+            if bid <= 0 or ask <= 0:
+                return None
+            legs.append({"symbol": sym, "q": q, "strike": k, "entry": t20.fill_in(q, bid, ask),
+                         "bid_in": bid, "ask_in": ask})
+        return {"id": f"{d.isoformat()}:{bk}:{r['ticker']}", "date": d.isoformat(), "book": bk, "ticker": r["ticker"],
+                "side": "bull" if score > 0 else "bear", "score": score, "kind": plan.kind,
+                "expiry": plan.expiry.isoformat(), "legs": legs, "px_in": r["px"], "or_hi": r["or_hi"],
+                "or_lo": r["or_lo"], "votes": r["votes"], "news_llm": r.get("news_llm"), "net_gex": r.get("net_gex"),
+                "opened": now.isoformat(timespec="seconds"),
+                "net_in": round(-sum(x["q"] * x["entry"] for x in legs), 2)}
+
+    def _t20_manage(self, rec: dict, now: datetime) -> bool:
+        """True when the trade closed this cycle (stop on the opening range, else 15:45; a day-old trade closes now)."""
+        d = now.date()
+        reason = None
+        if rec["date"] != d.isoformat() or now.astimezone(ET).time() >= t20.EXIT_AT:
+            reason = "TIME"
+        else:
+            try:
+                b = day_slice(self.market.bars(rec["ticker"], now), d)
+            except Exception:  # noqa: BLE001 - try next cycle
+                return False
+            after = b[b.index >= datetime.combine(d, dtime(10, 0), ET)]
+            if len(after) and t20.stop_hit(rec["side"] == "bull", float(after["close"].iloc[-1]), rec["or_hi"],
+                                           rec["or_lo"]):
+                reason = "STOP"
+        if reason is None:
+            return False
+        for x in rec["legs"]:
+            bid, ask = self._option_bid_ask(x["symbol"])
+            if bid <= 0 and ask <= 0:
+                return False                                    # no quote: retry next cycle
+            x["exit"] = t20.fill_out(x["q"], bid, ask)
+        rec.update(exit_reason=reason, closed=now.isoformat(timespec="seconds"), pnl=t20.pnl(rec["legs"]))
+        return True
 
     # ------------------------------------------------------------- GEX ideas (paper)
     def gex_ideas(self, now: datetime, scan: bool) -> None:
