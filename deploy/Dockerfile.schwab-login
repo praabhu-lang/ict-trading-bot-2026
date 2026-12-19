@@ -1,0 +1,15 @@
+# Image for the Schwab auto-login job only (src/schwab_autologin.py): the bot's code + headless Chromium.
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/app PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt playwright==1.66.1 \
+ && playwright install --with-deps chromium
+
+COPY src/ src/
+
+RUN useradd -m -u 1000 appuser && mkdir -p /app/data && chown -R appuser:appuser /app
+USER appuser
+CMD ["python", "-m", "src.schwab_autologin"]
