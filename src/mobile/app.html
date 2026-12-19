@@ -87,6 +87,13 @@
   .dl { margin-top:14px; border-top:1px solid var(--line); }
   .dl div { display:flex; justify-content:space-between; gap:16px; padding:12px 0; border-bottom:1px solid var(--line); }
   .dl dt { color:var(--muted); flex:none; } .dl dd { margin:0; text-align:right; font-weight:500; }
+  .dl .sec { display:block; border-bottom:0; padding:18px 0 4px; font-size:12px; font-weight:700; letter-spacing:.06em;
+    text-transform:uppercase; color:var(--faint); }
+  .amt small { display:block; font-size:11px; font-weight:600; color:var(--open); text-align:right; }
+  .note2 { color:var(--muted); font-size:13px; margin-top:8px; }
+  .chips { overflow-x:auto; scrollbar-width:none; } .chips::-webkit-scrollbar { display:none; }
+  .linkbtn { display:block; width:100%; border:0; background:none; color:var(--accent); font:inherit; font-weight:600;
+    padding:14px; cursor:pointer; }
   .close { margin-top:18px; width:100%; padding:14px; border:0; border-radius:14px; background:var(--bg); color:var(--ink);
     font:inherit; font-weight:600; }
   .err { background:var(--downbg); color:var(--down); padding:12px 14px; border-radius:14px; margin-bottom:12px; font-size:14px; }
@@ -230,25 +237,26 @@ function spark(points, base) {
 /* ---------- rows ---------- */
 function badge(key) { return $('div', {class: 'badge', style: `background:${COLORS[key] || '#888'}`}, SHORT[key] || '·'); }
 
-function strategyRow(s, withSpark) {
+function strategyRow(s, withSpark, opts = {}) {
   const meta = s.trades || s.open
     ? [s.trades ? `${s.trades} trade${s.trades === 1 ? '' : 's'}` : null,
        s.trades && !withSpark ? `${Math.round(100 * s.wins / s.trades)}% wins` : null, s.open ? `${s.open} open` : null]
         .filter(Boolean).join(' · ')
     : 'No trades yet';
-  return $('button', {class: 'row', onclick: () => go({name: 'strategy', key: s.key})},
+  return $('button', {class: 'row', onclick: () => go({name: 'strategy', key: s.key, hist: !!opts.hist})},
     badge(s.key),
     $('div', {class: 'main'}, $('div', {class: 'title'}, s.label), $('div', {class: 'meta'}, meta)),
-    withSpark ? spark(s.curve, D.capital) : null,
+    withSpark ? spark(s.curve, opts.hist ? 0 : D.capital) : null,
     $('div', {class: 'right'}, $('div', {class: `amt num ${tone(s.pnl)}`}, money(s.pnl)),
-      $('div', {class: `pct num ${tone(s.pnl)}`}, pct(s.return_pct))),
+      s.return_pct == null ? null : $('div', {class: `pct num ${tone(s.pnl)}`}, pct(s.return_pct))),
     chev());
 }
 
 function tradeRow(t) {
-  const right = t.status === 'OPEN'
-    ? $('span', {class: 'pill open'}, t.close_pending ? 'Closing' : 'Open')
-    : $('div', {class: `amt num ${tone(t.pnl)}`}, money(t.pnl));
+  const label = t.close_pending ? 'closing' : 'open';
+  const right = t.status !== 'OPEN' ? $('div', {class: `amt num ${tone(t.pnl)}`}, money(t.pnl))
+    : t.upnl != null ? $('div', {class: `amt num ${tone(t.upnl)}`}, money(t.upnl), $('small', {}, label))
+    : $('span', {class: 'pill open'}, t.close_pending ? 'Closing' : 'Open');
   return $('button', {class: 'row', onclick: () => openTrade(t)},
     badge(t.sleeve),
     $('div', {class: 'main'}, $('div', {class: 'title'}, t.headline),
@@ -281,6 +289,9 @@ function home() {
     open.length ? list(open.map(tradeRow), '') : null,
     $('h2', {}, 'Latest results'),
     list(recent.map(tradeRow), `No closed trades since ${D.start} yet.`),
+    D.history && D.history.trades.length
+      ? $('button', {class: 'linkbtn', onclick: () => { filter = 'history'; switchTab('trades'); }},
+          `See ${D.history.total.trades} earlier trades in History ›`) : null,
     $('div', {class: 'foot'}, `Updated ${D.as_of} · `, $('a', {href: '/logout'}, 'Log out')),
   ];
 }
@@ -293,16 +304,40 @@ function strategies() {
 }
 
 function trades() {
+  const chip = (k, label) => $('button', {class: 'chip' + (filter === k ? ' on' : ''),
+    onclick: () => { filter = k; render(); window.scrollTo(0, 0); }}, label);
+  const chips = $('div', {class: 'chips'}, chip('all', 'All'), chip('open', 'Open'), chip('closed', 'Closed'),
+                  chip('history', 'History'));
+  if (filter === 'history') return [header('Trades'), chips, ...historyView()];
   const pick = {all: () => true, open: x => x.status === 'OPEN', closed: x => x.status !== 'OPEN'}[filter];
   const rows = D.trades.filter(pick);
-  const chip = (k, label) => $('button', {class: 'chip' + (filter === k ? ' on' : ''),
-    onclick: () => { filter = k; render(); }}, label);
-  return [header('Trades'),
-    $('div', {class: 'chips'}, chip('all', 'All'), chip('open', 'Open'), chip('closed', 'Closed')),
+  return [header('Trades'), chips,
+    $('div', {class: 'meta', style: 'margin:-4px 4px 10px'}, `Since ${D.start}, each strategy on its own ${money(D.capital, false)}.`),
     list(rows.map(tradeRow), filter === 'open' ? 'Nothing open right now.' : `No trades since ${D.start} yet.`)];
 }
 
+function historyView() {
+  const H = D.history, t = H.total;
+  if (!H.trades.length) return [list([], 'No earlier trades.')];
+  return [
+    $('section', {class: 'hero'},
+      $('div', {class: 'label'}, `Before the $10k split · ${H.label}`),
+      $('div', {class: `big num ${tone(t.pnl)}`}, money(t.pnl)),
+      $('div', {class: 'sub'},
+        $('span', {class: 'pill'}, `${t.trades} trade${t.trades === 1 ? '' : 's'}`),
+        t.trades ? $('span', {class: 'pill'}, `${Math.round(100 * t.wins / t.trades)}% wins`) : null,
+        t.open ? $('span', {class: 'pill open'}, `${t.open} open`) : null),
+      chart(t.curve, 0),
+      $('div', {class: 'note2'}, H.note)),
+    $('h2', {}, 'By strategy'),
+    list(H.strategies.map(s => strategyRow(s, true, {hist: true})), ''),
+    $('h2', {}, 'Trades'),
+    list(H.trades.map(tradeRow), ''),
+  ];
+}
+
 function strategy(key) {
+  if (view.hist) return historyStrategy(key);
   const s = D.strategies.find(x => x.key === key);
   if (!s) return home();
   const stat = (k, v, cls = '') => $('div', {class: 'stat'}, $('div', {class: 'k'}, k), $('div', {class: `v num ${cls}`}, v));
@@ -321,6 +356,22 @@ function strategy(key) {
       stat('Worst drop', s.drawdown_pct ? pct(s.drawdown_pct) : '—', s.drawdown_pct ? 'down' : '')),
     $('h2', {}, 'Trades'),
     list(D.trades.filter(x => x.sleeve === key).map(tradeRow), 'No trades yet.'),
+  ];
+}
+
+function historyStrategy(key) {
+  const s = D.history.strategies.find(x => x.key === key);
+  if (!s) return trades();
+  return [
+    $('button', {class: 'back', onclick: () => history.back()}, '‹ Back'),
+    $('section', {class: 'hero'},
+      $('div', {class: 'label'}, `${s.label} · before the $10k split`),
+      $('div', {class: `big num ${tone(s.pnl)}`}, money(s.pnl)),
+      $('div', {class: 'sub'}, $('span', {class: 'pill'}, `${s.trades} trade${s.trades === 1 ? '' : 's'}`),
+        s.trades ? $('span', {class: 'pill'}, `${Math.round(100 * s.wins / s.trades)}% wins`) : null),
+      chart(s.curve, 0)),
+    $('h2', {}, 'Trades'),
+    list(D.history.trades.filter(x => x.sleeve === key).map(tradeRow), 'No trades.'),
   ];
 }
 
@@ -359,9 +410,9 @@ async function closeTrade(t, btn) {
 }
 
 function openTrade(t, push = true) {
-  const amt = t.status === 'OPEN'
-    ? $('div', {class: 'big'}, $('span', {class: 'pill open'}, t.close_pending ? 'Closing' : 'Open'))
-    : $('div', {class: `big num ${tone(t.pnl)}`}, money(t.pnl));
+  const amt = t.status !== 'OPEN' ? $('div', {class: `big num ${tone(t.pnl)}`}, money(t.pnl))
+    : $('div', {}, t.upnl != null ? $('div', {class: `big num ${tone(t.upnl)}`}, money(t.upnl)) : null,
+        $('span', {class: 'pill open'}, t.close_pending ? 'Closing' : t.upnl != null ? 'Open · profit/loss now' : 'Open'));
   let action = null;
   if (t.status === 'OPEN' && t.close_pending) {
     action = $('div', {class: 'notice'}, 'Close requested. The bot closes it at its next check — within about 30 seconds while the market is open, otherwise at the next open.');
@@ -375,7 +426,8 @@ function openTrade(t, push = true) {
     $('h3', {}, t.headline),
     $('div', {class: 'meta'}, [dayName(t.date), t.time].filter(Boolean).join(' · ')),
     amt,
-    $('dl', {class: 'dl'}, t.details.map(d => $('div', {}, $('dt', {}, d.label), $('dd', {class: 'num'}, d.value)))),
+    $('dl', {class: 'dl'}, t.details.map(d => d.section ? $('div', {class: 'sec'}, d.section)
+      : $('div', {}, $('dt', {}, d.label), $('dd', {class: 'num'}, d.value)))),
     action,
     $('button', {class: 'close', onclick: () => history.back()}, 'Done'));
   sheet.scrollTop = 0; sheet.classList.add('on'); scrim.classList.add('on');
@@ -395,8 +447,10 @@ function switchTab(k) { if (sheet.classList.contains('on')) closeSheet();
 window.addEventListener('popstate', e => {
   const st = e.state || {name: 'home'};
   closeSheet();
-  if (st.trade && D) { const t = D.trades.find(x => x.id === st.trade); if (t) openTrade(t, false); }
-  if (st.name !== view.name || st.key !== view.key) { view = {name: st.name, key: st.key, from: st.from}; render(); }
+  if (st.trade && D) { const t = [...D.trades, ...D.history.trades].find(x => x.id === st.trade);
+    if (t) openTrade(t, false); }
+  if (st.name !== view.name || st.key !== view.key || st.hist !== view.hist) {
+    view = {name: st.name, key: st.key, from: st.from, hist: st.hist}; render(); }
 });
 
 async function load() {

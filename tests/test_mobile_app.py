@@ -54,18 +54,46 @@ def test_build_counts_only_sleeve_trades_since_the_start():
     assert out["total"]["pnl"] == 20.0 and out["total"]["open"] == 1 and out["capital"] == 10_000
 
 
-def test_trade_details_are_plain_words():
+def det(v):
+    return {x["label"]: x["value"] for x in v["details"] if "label" in x}
+
+
+def test_trade_details_are_plain_words_in_sections():
     v = ma.trade_view(TRADES[0])
-    d = {x["label"]: x["value"] for x in v["details"]}
-    assert v["headline"] == "SPY put" and d["Contract"] == "SPY 590 put · Dec 22"
-    assert d["Profit / loss"] == "+$100.00" and d["Why it closed"] == "Reached the VWAP target"
-    assert d["Held for"] == "2 h 30 min" and d["Opened"].startswith("Tue Dec 22, 10:05 AM")
-    assert d["Setup"] == "Swept pVAH 590.5 and reclaimed it"
-    c = {x["label"]: x["value"] for x in ma.trade_view(TRADES[1])["details"]}
-    assert c["Structure"] == "Credit spread" and c["Entry"] == "$1.20 credit per spread"
-    assert "sold AAPL 240 put" in c["Trade"]
-    s = {x["label"]: x["value"] for x in ma.trade_view(TRADES[2])["details"]}
-    assert s["Credit received"] == "$0.40 per spread" and s["Profit / loss"] == "-$80.00"
+    d = det(v)
+    assert [x["section"] for x in v["details"] if "section" in x] == ["Trade", "Prices", "Result", "Timing", "Setup"]
+    assert v["headline"] == "SPY put" and d["Contract"] == "SPY 590 put · Dec 22" and d["Contracts"] == "2"
+    assert d["Entry price"] == "$1.50  ($300.00 paid)" and d["Exit price"] == "$2.00  ($400.00 received)"
+    assert d["Profit / loss"] == "+$100.00" and d["Return on risk"] == "+33%" and d["Max loss"].startswith("$300.00")
+    assert d["Why it closed"] == "Reached the VWAP target" and d["Held for"] == "2 h 30 min"
+    assert d["Opened"].startswith("Tue Dec 22, 10:05 AM") and d["Setup"] == "Swept pVAH 590.5 and reclaimed it"
+    assert d["SPY stop"] == "$591.20" and d["Expiry"] == "Tue Dec 22"
+    s = det(ma.trade_view(TRADES[2]))
+    assert s["Credit received"].startswith("$0.40 per spread") and s["Profit / loss"] == "-$80.00"
+
+
+def test_open_trades_show_live_prices_and_unrealized_pnl():
+    live = {"options": {"AAPL261226P00235000": (0.30, 0.34), "AAPL261226P00240000": (1.00, 1.10)},
+            "stocks": {"AAPL": 251.5}}
+    v = ma.trade_view(TRADES[1], live)
+    d = det(v)
+    # credit put spread: entry -1.20 (credit); value now long 0.32 - short 1.05 = -0.73 -> +0.47 x 2 x 100
+    assert v["pnl"] is None and v["upnl"] == 94.0 and d["Profit / loss now"] == "+$94.00"
+    assert d["Entry (credit)"].startswith("$1.20 per spread") and d["Value now"].startswith("$0.73 credit")
+    assert d["AAPL now"] == "$251.50"
+    one = dict(TRADES[0], status="OPEN", realized_pnl=None, exit_price=None, closed_at=None, exit_reason=None)
+    d1 = det(ma.trade_view(one, {"options": {"SPY261222P00590000": (1.70, 1.80)}}))
+    assert d1["Price now"].startswith("$1.75") and d1["Profit / loss now"] == "+$50.00"
+    assert det(ma.trade_view(one))["Profit / loss now"] == "no live price yet"
+
+
+def test_history_is_the_bot_trades_before_the_start_in_dollars():
+    out = ma.build(TRADES, Settings(sleeve_start="2026-12-21"), date(2026, 12, 22))
+    h = out["history"]
+    assert [t["id"] for t in h["trades"]] == [5]                         # imported row left out
+    assert h["total"]["pnl"] == -500.0 and h["total"]["return_pct"] is None and h["capital"] is None
+    assert [p["v"] for p in h["total"]["curve"]] == [0.0, -500.0]
+    assert h["strategies"][0]["key"] == "vps" and h["strategies"][0]["pnl"] == -500.0
 
 
 def test_icons_are_valid_pngs():

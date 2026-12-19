@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 HERE = Path(__file__).parent / "mobile"
 SESSION_DAYS = 30
-LEDGER_TTL = 30
+LEDGER_TTL = 20
 MAX_FAILED, LOCK_SECONDS = 5, 300
 COOKIE = "app_session"
 
@@ -120,6 +120,8 @@ def _held(a: Optional[datetime], b: Optional[datetime]) -> Optional[str]:
     if not a or not b:
         return None
     m = int((b - a).total_seconds() // 60)
+    if m < 0:
+        return None
     if m < 60:
         return f"{m} min"
     if m < 24 * 60:
@@ -127,82 +129,181 @@ def _held(a: Optional[datetime], b: Optional[datetime]) -> Optional[str]:
     return f"{m // 1440} d {(m % 1440) // 60} h"
 
 
-def trade_view(t: dict) -> dict:
-    """One trade for the phone: a headline and a list of (label, value) details in plain words."""
+def _money(v: float, sign: bool = False) -> str:
+    return f"{'+' if sign and v > 0 else '-' if v < 0 else ''}${abs(v):,.2f}"
+
+
+def _when(dt: datetime) -> str:
+    return f"{dt:%a %b} {dt.day}, {dt:%I:%M %p} ET".replace(" 0", " ")
+
+
+def _mid(q) -> Optional[float]:
+    if not q:
+        return None
+    bid, ask = q
+    if bid > 0 and ask > 0:
+        return round((bid + ask) / 2, 2)
+    return round(bid or ask, 2) if (bid or ask) else None
+
+
+def trade_view(t: dict, live: Optional[dict] = None) -> dict:
+    """One trade for the phone: headline, P&L (realized, or unrealized from live quotes while open) and the
+    details in plain words, grouped in sections: Trade, Prices, Result, Timing, Setup."""
     key = sl.sleeve_of(t)
     notes = t.get("notes") or ""
     f = _fields(notes)
+    live = live or {}
+    oq, sq = live.get("options") or {}, live.get("stocks") or {}
     opened, closed = _et(t.get("opened_at")), _et(t.get("closed_at"))
-    pnl = float(t["realized_pnl"]) if t.get("realized_pnl") is not None else None
+    is_open = t.get("status") == "OPEN"
+    pnl = float(t["realized_pnl"]) if t.get("realized_pnl") is not None and not is_open else None
     qty = float(t.get("qty") or 0)
     entry = float(t.get("entry_price") or 0)
-    exit_ = t.get("exit_price")
-    side = "Bullish" if t.get("direction") == "bull" else "Bearish"
-    rows: list[tuple[str, str]] = [("Strategy", sl.LABELS.get(key, "Other"))]
+    exit_ = float(t["exit_price"]) if t.get("exit_price") is not None else None
+    und = t.get("underlying") or ""
+    occ = parse_occ(t.get("symbol") or "")
+    sec: dict[str, list[tuple[str, str]]] = {"Trade": [], "Prices": [], "Result": [], "Timing": [], "Setup": []}
+    T, P, R, W, S = (sec[k] for k in sec)
+    T.append(("Strategy", sl.LABELS.get(key, "Other bot trade")))
+    upnl, risk = None, None
+
+    def quote_rows(label: str, sym: str) -> Optional[float]:
+        q = oq.get(sym)
+        m = _mid(q)
+        if m is not None:
+            P.append((label, f"${m:.2f}  (bid {q[0]:.2f} / ask {q[1]:.2f})"))
+        return m
 
     if key == sl.CS:
-        rows.append(("Trade", f"Sold {contract_name(t['symbol'])} / bought {contract_name(f.get('long', ''))}"))
-        rows += [("Spreads", f"{qty:g}"), ("Credit received", f"${entry:.2f} per spread")]
+        long_sym = f.get("long", "")
+        T += [("Sold", contract_name(t["symbol"])), ("Bought", contract_name(long_sym)), ("Spreads", f"{qty:g}")]
+        width = float(f.get("width") or 0)
+        P.append(("Credit received", f"${entry:.2f} per spread  ({_money(entry * 100 * qty)} total)"))
+        if f.get("short_px") and f.get("long_px"):
+            P.append(("Leg fills", f"sold at ${float(f['short_px']):.2f} / bought at ${float(f['long_px']):.2f}"))
         if exit_ is not None:
-            rows.append(("Paid to close", f"${float(exit_):.2f} per spread"))
-        headline, what = f"{t['underlying']} call credit spread", "Credit spread"
-    elif key == sl.TOP20:
-        kind = KINDS.get(f.get("kind", ""), "Option")
-        legs = f"Bought {contract_name(t['symbol'])}"
-        if f.get("short"):
-            legs += f" / sold {contract_name(f['short'])}"
-        rows += [("Trade", legs), ("Structure", kind), ("Contracts", f"{qty:g}")]
-        rows.append(("Entry", f"${abs(entry):.2f} {'credit' if entry < 0 else 'debit'} per spread"
-                     if f.get("short") else f"${entry:.2f} per contract"))
+            P.append(("Paid to close", f"${exit_:.2f} per spread  ({_money(exit_ * 100 * qty)} total)"))
+        if is_open:
+            ms, ml = _mid(oq.get(t["symbol"])), _mid(oq.get(long_sym))
+            if ms is not None and ml is not None:
+                now = round(ms - ml, 2)
+                P.append(("Cost to close now", f"${now:.2f} per spread"))
+                upnl = round((entry - now) * 100 * qty, 2)
+        if width:
+            risk = round((width - entry) * 100 * qty, 2)
+            R.append(("Max loss", f"{_money(risk)}  (${width:g} wide - ${entry:.2f} credit)"))
+            R.append(("Max profit", _money(entry * 100 * qty)))
+        headline, what = f"{und} call credit spread", "Credit spread"
+    elif key == sl.TOP20 and f.get("short"):
+        kind = KINDS.get(f.get("kind", ""), "Spread")
+        T += [("Structure", kind), ("Bought", contract_name(t["symbol"])), ("Sold", contract_name(f["short"])),
+              ("Spreads", f"{qty:g}")]
+        word = "credit" if entry < 0 else "debit"
+        P.append((f"Entry ({word})", f"${abs(entry):.2f} per spread  ({_money(abs(entry) * 100 * qty)} total)"))
+        if f.get("long_px") and f.get("short_px"):
+            P.append(("Leg fills", f"bought at ${float(f['long_px']):.2f} / sold at ${float(f['short_px']):.2f}"))
         if exit_ is not None:
-            rows.append(("Exit", f"${float(exit_):.2f} per {'spread' if f.get('short') else 'contract'}"))
-        headline, what = f"{t['underlying']} {kind.lower()}", kind
+            P.append(("Exit (net value)", f"${exit_:.2f} per spread"))
+        if is_open:
+            ml, ms = _mid(oq.get(t["symbol"])), _mid(oq.get(f["short"]))
+            if ml is not None and ms is not None:
+                now = round(ml - ms, 2)
+                val = f"${abs(now):.2f} {'credit' if now < 0 else 'debit'}"
+                P.append(("Value now", f"{val} per spread  (long {ml:.2f} / short {ms:.2f})"))
+                upnl = round((now - entry) * 100 * qty, 2)
+        try:
+            width = abs(float(f["long_k"]) - float(f["short_k"]))
+        except (KeyError, ValueError):
+            width = 0.0
+        if f.get("kind") == "credit" and width:
+            risk = round((width - abs(entry)) * 100 * qty, 2)
+        elif entry > 0:
+            risk = round(entry * 100 * qty, 2)
+        if risk:
+            R.append(("Max loss", _money(risk)))
+        headline, what = f"{und} {kind.lower()}", kind
     else:
-        rows += [("Contract", contract_name(t["symbol"])), ("Contracts", f"{qty:g}"),
-                 ("Bought at", f"${entry:.2f}")]
+        what = ("Call" if occ[2] == "C" else "Put") if occ else "Stock"
+        headline = f"{und} {what.lower()}"
+        mult = 100 if occ else 1
+        T += [("Contract" if occ else "Symbol", contract_name(t["symbol"])),
+              ("Contracts" if occ else "Shares", f"{qty:g}")]
+        P.append(("Entry price", f"${entry:.2f}  ({_money(entry * mult * qty)} paid)"))
         if exit_ is not None:
-            rows.append(("Sold at", f"${float(exit_):.2f}"))
-        p = parse_occ(t.get("symbol") or "")
-        what = ("Call" if p and p[2] == "C" else "Put") if p else "Stock"
-        headline = f"{t['underlying']} {what.lower()}"
-    rows.append(("Direction", side))
-    cost = abs(entry) * qty * 100
-    if pnl is not None:
-        rows.append(("Profit / loss", f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}"))
-        if cost > 0 and key not in (sl.CS,) and not f.get("short"):
-            rows.append(("Return on premium", f"{100 * pnl / cost:+.0f}%"))
+            P.append(("Exit price", f"${exit_:.2f}  ({_money(exit_ * mult * qty)} received)"))
+        if is_open:
+            m = quote_rows("Price now", t["symbol"])
+            if m is not None:
+                sign = -1 if (not occ and t.get("direction") == "bear") else 1
+                upnl = round(sign * (m - entry) * mult * qty, 2)
+        hw = t.get("high_water")
+        if occ and hw and float(hw) > 0:
+            P.append(("Best price seen", f"${float(hw):.2f}"))
+        stop = t.get("broker_stop_price") or t.get("stop_price")
+        if stop:
+            P.append(("Stop price", f"${float(stop):.2f}"))
+        if occ:
+            risk = round(entry * 100 * qty, 2)
+            R.append(("Max loss", f"{_money(risk)}  (the premium paid)"))
+    T.append(("Direction", "Bullish" if t.get("direction") == "bull" else "Bearish"))
+    if occ:
+        exp = occ[1]
+        left = (exp - datetime.now(ET).date()).days
+        T.append(("Expiry", f"{exp:%a %b} {exp.day}" + (f"  ({left} day{'s' if left != 1 else ''} left)"
+                                                         if is_open and left >= 0 else "")))
+    if und and sq.get(und):
+        P.append((f"{und} now", f"${sq[und]:.2f}"))
+    if t.get("underlying_stop") is not None and key in (sl.VPS, sl.GEX_INDEX, sl.GEX_STOCK):
+        P.append((f"{und} stop", f"${float(t['underlying_stop']):.2f}"))
+    if t.get("underlying_target") is not None and key in (sl.VPS, sl.GEX_INDEX, sl.GEX_STOCK):
+        P.append((f"{und} target", f"${float(t['underlying_target']):.2f}"))
+
+    shown = pnl if pnl is not None else upnl
+    if shown is not None:
+        R.insert(0, ("Profit / loss" if pnl is not None else "Profit / loss now", _money(shown, sign=True)))
+        if risk:
+            R.insert(1, ("Return on risk", f"{100 * shown / risk:+.0f}%"))
+    elif is_open:
+        R.insert(0, ("Profit / loss now", "no live price yet"))
     if opened:
-        rows.append(("Opened", f"{opened:%a %b} {opened.day}, {opened:%I:%M %p} ET".replace(" 0", " ")))
+        W.append(("Opened", _when(opened)))
     if closed:
-        rows.append(("Closed", f"{closed:%a %b} {closed.day}, {closed:%I:%M %p} ET".replace(" 0", " ")))
-    held = _held(opened, closed)
+        W.append(("Closed", _when(closed)))
+    held = _held(opened, closed or (datetime.now(ET) if is_open else None))
     if held:
-        rows.append(("Held for", held))
+        W.append(("Open for" if is_open else "Held for", held))
     if t.get("exit_reason"):
         r = t["exit_reason"]
-        rows.append(("Why it closed", REASONS.get(r, r.replace("_", " ").capitalize())))
-    if t.get("underlying_stop") is not None and key in (sl.VPS, sl.GEX_INDEX, sl.GEX_STOCK):
-        rows.append((f"{t['underlying']} stop", f"{float(t['underlying_stop']):.2f}"))
-    if t.get("underlying_target") is not None and key in (sl.VPS, sl.GEX_INDEX, sl.GEX_STOCK):
-        rows.append((f"{t['underlying']} target", f"{float(t['underlying_target']):.2f}"))
+        W.append(("Why it closed", REASONS.get(r, r.replace("_", " ").capitalize())))
     if key in (sl.GEX_INDEX, sl.GEX_STOCK):
         parts = notes.split("|")
         if len(parts) > 1:
-            rows.append(("Setup", parts[1]))
+            S.append(("Setup", parts[1]))
+        if len(parts) > 2 and parts[2].startswith("grade"):
+            S.append(("Grade", parts[2].split(" ", 1)[-1]))
     if key == sl.VPS and f.get("level"):
-        rows.append(("Setup", f"Swept {f['level']} and reclaimed it"))
+        S.append(("Setup", f"Swept {f['level']} and reclaimed it"))
     if key == sl.TOP20:
-        rows.append(("Signal score", f"{t.get('signal_score')}"))
-    return {"id": t["id"], "sleeve": key, "ticker": t.get("underlying"), "headline": headline, "what": what,
-            "status": t.get("status"), "pnl": pnl, "date": (opened or closed).date().isoformat() if (opened or closed)
-            else t.get("trade_date"), "time": f"{opened:%I:%M %p}".lstrip("0") if opened else "",
-            "details": [{"label": a, "value": b} for a, b in rows]}
+        S.append(("Signal score", f"{t.get('signal_score'):g}" if t.get("signal_score") is not None else "—"))
+        if f.get("book"):
+            S.append(("Book", f.get("book")))
+    if key == sl.FC and "delta" in notes:
+        S.append(("Delta at entry", notes.split("delta", 1)[1].split("|")[0].strip()))
+    details = []
+    for name, rows in sec.items():
+        if rows:
+            details.append({"section": name})
+            details += [{"label": a, "value": b} for a, b in rows]
+    return {"id": t["id"], "sleeve": key or "other", "ticker": und, "headline": headline, "what": what,
+            "status": t.get("status"), "pnl": pnl, "upnl": upnl,
+            "date": (opened or closed).date().isoformat() if (opened or closed) else t.get("trade_date"),
+            "time": f"{opened:%I:%M %p}".lstrip("0") if opened else "", "details": details}
 
 
-def curve(trades: list[dict], capital: float, start: str) -> list[dict]:
-    """Balance after each closed trade, from capital at the start date: [{t: ISO time ET, v: balance}]."""
-    pts = [{"t": f"{start}T09:30:00", "v": round(capital, 2)}]
-    eq = capital
+def curve(trades: list[dict], base: float, start: str) -> list[dict]:
+    """Balance (base + realized P&L) after each closed trade, from the start date: [{t: ISO time ET, v}]."""
+    pts = [{"t": f"{start}T09:30:00", "v": round(base, 2)}]
+    eq = base
     for t in sorted((t for t in trades if t.get("status") == "CLOSED"), key=lambda t: t.get("closed_at") or ""):
         eq += float(t.get("realized_pnl") or 0)
         when = _et(t.get("closed_at"))
@@ -210,16 +311,56 @@ def curve(trades: list[dict], capital: float, start: str) -> list[dict]:
     return pts
 
 
-def build(trades: list[dict], s: Settings, today: date, close_requests: Optional[dict] = None) -> dict:
+def _views(mine: list[dict], pending: set, live: Optional[dict]) -> list[dict]:
+    views = [dict(trade_view(t, live), close_pending=t.get("status") == "OPEN" and str(t["id"]) in pending)
+             for t in mine]
+    open_ = sorted((v for v in views if v["status"] == "OPEN"), key=lambda v: (v["date"] or "", v["id"]))
+    closed = sorted((v for v in views if v["status"] != "OPEN"), key=lambda v: (v["date"] or "", v["id"]),
+                    reverse=True)
+    return open_ + closed
+
+
+def bot_history(t: dict, start: str) -> bool:
+    """Before the sleeves: the bot's own trades (imported broker history left out)."""
+    return (t.get("trade_date") or "") < start and not (t.get("notes") or "").startswith("imported|")
+
+
+def build_history(trades: list[dict], s: Settings, pending: set, live: Optional[dict]) -> dict:
+    """The bot's trades before sleeve_start, under the old sizing: $ only (no % - there was no $10k each)."""
+    mine = [t for t in trades if bot_history(t, s.sleeve_start)]
+    first = min((t["trade_date"] for t in mine), default=s.sleeve_start)
+    groups: dict[str, list[dict]] = {}
+    for t in mine:
+        groups.setdefault(sl.sleeve_of(t) or "other", []).append(t)
+    order = [k for k in (*sl.ORDER, "other") if k in groups]
+    rows = []
+    for k in order:
+        ts = groups[k]
+        closed = [t for t in ts if t.get("status") == "CLOSED"]
+        pnl = round(sum(float(t.get("realized_pnl") or 0) for t in closed), 2)
+        rows.append({"key": k, "label": sl.LABELS.get(k, "Other bot trades"), "pnl": pnl, "equity": None,
+                     "return_pct": None, "trades": len(closed),
+                     "wins": sum(float(t.get("realized_pnl") or 0) > 0 for t in closed),
+                     "open": sum(t.get("status") == "OPEN" for t in ts), "drawdown_pct": None, "today": None,
+                     "curve": curve(ts, 0.0, first)})
+    views = _views(mine, pending, live)
+    end = date.fromisoformat(s.sleeve_start)
+    f0 = date.fromisoformat(first)
+    closed_all = [t for t in mine if t.get("status") == "CLOSED"]
+    return {"label": f"{f0:%b} {f0.day} – {end:%b} {end.day - 1}" if end.day > 1 else "Before the $10k split",
+            "capital": None, "note": "Old sizing: before each strategy had its own $10k.",
+            "total": {"pnl": round(sum(r["pnl"] for r in rows), 2), "return_pct": None, "today": None,
+                      "trades": len(closed_all), "wins": sum(float(t.get("realized_pnl") or 0) > 0 for t in closed_all),
+                      "open": sum(1 for v in views if v["status"] == "OPEN"), "curve": curve(mine, 0.0, first)},
+            "strategies": rows, "trades": views}
+
+
+def build(trades: list[dict], s: Settings, today: date, close_requests: Optional[dict] = None,
+          live: Optional[dict] = None) -> dict:
     mine = [t for t in trades if sl.sleeve_of(t) and sl.counted(t, s.sleeve_start)]
     pending = {str(k) for k in (close_requests or {})}
     rows = sl.summary(mine, s.sleeve_capital, s.sleeve_start, today)
-    views = sorted((dict(trade_view(t), close_pending=t.get("status") == "OPEN" and str(t["id"]) in pending)
-                    for t in mine), key=lambda v: (v["status"] != "OPEN", v["date"] or "", v["id"]),
-                   reverse=False)
-    open_ = [v for v in views if v["status"] == "OPEN"]
-    closed = sorted((v for v in views if v["status"] != "OPEN"), key=lambda v: (v["date"] or "", v["id"]),
-                    reverse=True)
+    views = _views(mine, pending, live)
     total = round(sum(r.pnl for r in rows), 2)
     capital = s.sleeve_capital * len(rows)
     start = date.fromisoformat(s.sleeve_start)
@@ -228,14 +369,77 @@ def build(trades: list[dict], s: Settings, today: date, close_requests: Optional
         "start": f"{start:%b} {start.day}", "capital": s.sleeve_capital,
         "total": {"pnl": total, "return_pct": round(100 * total / capital, 2) if capital else 0.0,
                   "today": round(sum(r.today_pnl for r in rows), 2), "trades": sum(r.trades for r in rows),
-                  "open": len(open_), "curve": curve(mine, capital, s.sleeve_start)},
+                  "wins": sum(r.wins for r in rows),
+                  "open": sum(1 for v in views if v["status"] == "OPEN"), "curve": curve(mine, capital, s.sleeve_start)},
         "strategies": [{"key": r.key, "label": r.label, "pnl": r.pnl, "equity": r.equity, "return_pct": r.return_pct,
                         "trades": r.trades, "wins": r.wins, "open": r.open, "drawdown_pct": r.max_drawdown_pct,
                         "today": r.today_pnl,
                         "curve": curve([t for t in mine if sl.sleeve_of(t) == r.key], s.sleeve_capital,
                                        s.sleeve_start)} for r in rows],
-        "trades": open_ + closed,
+        "trades": views,
+        "history": build_history(trades, s, pending, live),
     }
+
+
+class Quotes:
+    """Live prices for OPEN trades from Alpaca market data (read-only; never the trading API), cached 20 s."""
+    DATA = "https://data.alpaca.markets"
+
+    def __init__(self, ttl: float = 20.0):
+        self.key, self.secret = env("APCA_API_KEY_ID"), env("APCA_API_SECRET_KEY")
+        self.feed = env("ALPACA_OPTIONS_FEED", "indicative")
+        self.stock_feed = env("ALPACA_DATA_FEED", "iex")
+        self.ttl, self.at, self.cache, self.lock = ttl, 0.0, {}, threading.Lock()
+
+    def for_trades(self, trades: list[dict]) -> dict:
+        opts, stocks = set(), set()
+        for t in trades:
+            if t.get("status") != "OPEN":
+                continue
+            f = _fields(t.get("notes"))
+            for sym in (t.get("symbol"), f.get("long"), f.get("short")):
+                if sym and parse_occ(sym):
+                    opts.add(sym)
+            if t.get("underlying"):
+                stocks.add(t["underlying"])
+        if not (opts or stocks) or not (self.key and self.secret):
+            return {}
+        with self.lock:
+            k = (tuple(sorted(opts)), tuple(sorted(stocks)))
+            if self.cache.get("k") == k and time.time() - self.at < self.ttl:
+                return self.cache["v"]
+            v = {"options": self._options(sorted(opts)), "stocks": self._stocks(sorted(stocks))}
+            self.cache, self.at = {"k": k, "v": v}, time.time()
+            return v
+
+    def _get(self, path: str, params: dict) -> dict:
+        import requests
+
+        r = requests.get(self.DATA + path, params=params, timeout=8,
+                         headers={"APCA-API-KEY-ID": self.key, "APCA-API-SECRET-KEY": self.secret})
+        r.raise_for_status()
+        return r.json()
+
+    def _options(self, syms: list[str]) -> dict:
+        if not syms:
+            return {}
+        try:
+            q = self._get("/v1beta1/options/quotes/latest", {"symbols": ",".join(syms), "feed": self.feed})
+            return {s: (float(x.get("bp") or 0), float(x.get("ap") or 0)) for s, x in (q.get("quotes") or {}).items()}
+        except Exception as exc:  # noqa: BLE001 - details show "no live price yet"
+            log.warning("option quotes failed: %s", exc)
+            return {}
+
+    def _stocks(self, syms: list[str]) -> dict:
+        syms = [x for x in syms if x.isalpha()]
+        if not syms:
+            return {}
+        try:
+            q = self._get("/v2/stocks/trades/latest", {"symbols": ",".join(syms), "feed": self.stock_feed})
+            return {s: float(x.get("p") or 0) for s, x in (q.get("trades") or {}).items() if x.get("p")}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("stock prices failed: %s", exc)
+            return {}
 
 
 class Data:
@@ -247,6 +451,7 @@ class Data:
         self.store = store or Store.from_env(os.getenv("APP_STATE_DIR", "data/app"))
         self.lock = threading.Lock()
         self.at, self.cache = 0.0, None
+        self.quotes = Quotes()
 
     def payload(self, fresh: bool = False) -> dict:
         with self.lock:
@@ -256,7 +461,8 @@ class Data:
 
     def request_close(self, trade_id: int) -> tuple[bool, str]:
         """Record "Close now" for an OPEN bot trade in control.json; the engine does the closing."""
-        t = next((x for x in self.payload(fresh=True)["trades"] if x["id"] == trade_id), None)
+        p = self.payload(fresh=True)
+        t = next((x for x in p["trades"] + p["history"]["trades"] if x["id"] == trade_id), None)
         if t is None or t["status"] != "OPEN":
             return False, "This trade is not open any more."
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -279,7 +485,7 @@ class Data:
                 trades = led.trades(limit=50_000)
             finally:
                 led.conn.close()
-        return build(trades, s, datetime.now(ET).date(), requests)
+        return build(trades, s, datetime.now(ET).date(), requests, self.quotes.for_trades(trades))
 
 
 # ------------------------------------------------------------------------------------------------ icons
@@ -331,7 +537,7 @@ def manifest() -> dict:
                       {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}]}
 
 
-SW = """const C='app-v2';
+SW = """const C='app-v3';
 self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(['/'])));self.skipWaiting();});
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);
