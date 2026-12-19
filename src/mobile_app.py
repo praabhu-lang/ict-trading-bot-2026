@@ -1,7 +1,9 @@
 """Phone app (iPhone + Android): one profit/loss line per strategy and per trade; tap a trade for its details.
 
-`python -m src.mobile_app` (Cloud Run service ai-trading-app, deploy/deploy.sh). Read-only: it downloads the
-engine's ledger.db from the bucket every 30 s and never writes to it, never talks to a broker.
+`python -m src.mobile_app` (Cloud Run service ai-trading-app, deploy/deploy.sh). It downloads the engine's
+ledger.db from the bucket every 30 s and never writes to it, and never talks to a broker. Its one control,
+"Close now" on an open trade, only records a request in control.json (close_requests {trade id: time}); the
+engine's next cycle closes that trade through its normal exit path (src/app.py, TradingEngine.close_requested).
 
 Login: the same Google Authenticator code as the dashboard (MFA_SECRET); a signed, HttpOnly cookie keeps the
 phone logged in for SESSION_DAYS. Five wrong codes lock the login for 5 minutes.
@@ -47,6 +49,7 @@ REASONS = {
     "TARGET_VWAP": "Reached the VWAP target", "OPTION_STOP": "Option lost half its value",
     "EXPIRED": "Expired worthless - kept the full credit", "NEAR_STRIKE_CLOSE": "Bought back near the strike",
     "MANUAL_FLATTEN": "Closed by hand", "SIGNAL_INVALIDATED": "Setup no longer valid",
+    "MANUAL_CLOSE": "Closed by you in the app",
 }
 KINDS = {"long": "Long option", "debit": "Debit spread", "credit": "Credit spread"}
 
@@ -196,10 +199,23 @@ def trade_view(t: dict) -> dict:
             "details": [{"label": a, "value": b} for a, b in rows]}
 
 
-def build(trades: list[dict], s: Settings, today: date) -> dict:
+def curve(trades: list[dict], capital: float, start: str) -> list[dict]:
+    """Balance after each closed trade, from capital at the start date: [{t: ISO time ET, v: balance}]."""
+    pts = [{"t": f"{start}T09:30:00", "v": round(capital, 2)}]
+    eq = capital
+    for t in sorted((t for t in trades if t.get("status") == "CLOSED"), key=lambda t: t.get("closed_at") or ""):
+        eq += float(t.get("realized_pnl") or 0)
+        when = _et(t.get("closed_at"))
+        pts.append({"t": when.strftime("%Y-%m-%dT%H:%M:00") if when else pts[-1]["t"], "v": round(eq, 2)})
+    return pts
+
+
+def build(trades: list[dict], s: Settings, today: date, close_requests: Optional[dict] = None) -> dict:
     mine = [t for t in trades if sl.sleeve_of(t) and sl.counted(t, s.sleeve_start)]
+    pending = {str(k) for k in (close_requests or {})}
     rows = sl.summary(mine, s.sleeve_capital, s.sleeve_start, today)
-    views = sorted((trade_view(t) for t in mine), key=lambda v: (v["status"] != "OPEN", v["date"] or "", v["id"]),
+    views = sorted((dict(trade_view(t), close_pending=t.get("status") == "OPEN" and str(t["id"]) in pending)
+                    for t in mine), key=lambda v: (v["status"] != "OPEN", v["date"] or "", v["id"]),
                    reverse=False)
     open_ = [v for v in views if v["status"] == "OPEN"]
     closed = sorted((v for v in views if v["status"] != "OPEN"), key=lambda v: (v["date"] or "", v["id"]),
@@ -212,10 +228,12 @@ def build(trades: list[dict], s: Settings, today: date) -> dict:
         "start": f"{start:%b} {start.day}", "capital": s.sleeve_capital,
         "total": {"pnl": total, "return_pct": round(100 * total / capital, 2) if capital else 0.0,
                   "today": round(sum(r.today_pnl for r in rows), 2), "trades": sum(r.trades for r in rows),
-                  "open": len(open_)},
+                  "open": len(open_), "curve": curve(mine, capital, s.sleeve_start)},
         "strategies": [{"key": r.key, "label": r.label, "pnl": r.pnl, "equity": r.equity, "return_pct": r.return_pct,
                         "trades": r.trades, "wins": r.wins, "open": r.open, "drawdown_pct": r.max_drawdown_pct,
-                        "today": r.today_pnl} for r in rows],
+                        "today": r.today_pnl,
+                        "curve": curve([t for t in mine if sl.sleeve_of(t) == r.key], s.sleeve_capital,
+                                       s.sleeve_start)} for r in rows],
         "trades": open_ + closed,
     }
 
@@ -230,17 +248,30 @@ class Data:
         self.lock = threading.Lock()
         self.at, self.cache = 0.0, None
 
-    def payload(self) -> dict:
+    def payload(self, fresh: bool = False) -> dict:
         with self.lock:
-            if self.cache is None or time.time() - self.at > LEDGER_TTL:
+            if fresh or self.cache is None or time.time() - self.at > LEDGER_TTL:
                 self.cache, self.at = self._load(), time.time()
             return self.cache
+
+    def request_close(self, trade_id: int) -> tuple[bool, str]:
+        """Record "Close now" for an OPEN bot trade in control.json; the engine does the closing."""
+        t = next((x for x in self.payload(fresh=True)["trades"] if x["id"] == trade_id), None)
+        if t is None or t["status"] != "OPEN":
+            return False, "This trade is not open any more."
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.store.update_json("control.json", lambda c: {
+            **(c or {}), "close_requests": {**((c or {}).get("close_requests") or {}), str(trade_id): stamp}})
+        self.cache = None
+        log.warning("App close request for trade %s (%s)", trade_id, t["headline"])
+        return True, "Close requested. The bot closes it at its next check (within about 30 s while the market is open)."
 
     def _load(self) -> dict:
         from .app import load_settings
         from .core.ledger import Ledger
 
         s = load_settings(self.store)
+        requests = (self.store.read_json("control.json", {}) or {}).get("close_requests") or {}
         trades: list[dict] = []
         if self.store.download("ledger.db", "app_ledger.db") or os.path.exists(self.store.local_path("app_ledger.db")):
             led = Ledger(self.store.local_path("app_ledger.db"))
@@ -248,7 +279,7 @@ class Data:
                 trades = led.trades(limit=50_000)
             finally:
                 led.conn.close()
-        return build(trades, s, datetime.now(ET).date())
+        return build(trades, s, datetime.now(ET).date(), requests)
 
 
 # ------------------------------------------------------------------------------------------------ icons
@@ -300,7 +331,7 @@ def manifest() -> dict:
                       {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}]}
 
 
-SW = """const C='app-v1';
+SW = """const C='app-v2';
 self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(['/'])));self.skipWaiting();});
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);
@@ -371,7 +402,20 @@ def make_handler(auth: Auth, data):
             return self._send(404, b"not found", "text/plain")
 
         def do_POST(self):  # noqa: N802
-            if self.path.split("?", 1)[0] != "/login":
+            path = self.path.split("?", 1)[0]
+            if path == "/api/close":
+                # cookie (SameSite=Lax) + a custom header a cross-site form cannot send
+                if not auth.valid(self._cookie()) or self.headers.get("X-Requested-With") != "edge-lab":
+                    return self._send(401, b'{"error":"login"}', "application/json")
+                n = min(int(self.headers.get("Content-Length") or 0), 1000)
+                try:
+                    tid = int(json.loads(self.rfile.read(n) or b"{}").get("id"))
+                except (ValueError, TypeError, AttributeError):
+                    return self._send(400, b'{"error":"bad request"}', "application/json")
+                ok, msg = data.request_close(tid)
+                return self._send(200 if ok else 409, json.dumps({"ok": ok, "message": msg}).encode(),
+                                  "application/json")
+            if path != "/login":
                 return self._send(404, b"not found", "text/plain")
             n = min(int(self.headers.get("Content-Length") or 0), 1000)
             code = (parse_qs(self.rfile.read(n).decode(errors="ignore")).get("code") or [""])[0]

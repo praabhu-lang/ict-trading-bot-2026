@@ -102,6 +102,11 @@ def cmd_run(minutes: float, single: bool = False, flatten: bool = False) -> int:
                     ledger.set_kv("scan_handled_at", scan_req)
                     n = engine.scan_and_trade(clock.now(), trade=False)
                     ledger.log("INFO", f"Dashboard post-open scan {scan_req}: {n} tickers analysed")
+                for tid, at in (ctl.get("close_requests") or {}).items():   # phone app "Close now"
+                    if ledger.get_kv(f"close_handled:{tid}") == at:
+                        continue
+                    if engine.close_requested(int(tid)) == "done":
+                        ledger.set_kv(f"close_handled:{tid}", at)
                 request = ctl.get("flatten_requested_at")
                 if request and request != ledger.get_kv("flatten_handled_at"):
                     ledger.log("WARN", f"Dashboard flatten request {request}")

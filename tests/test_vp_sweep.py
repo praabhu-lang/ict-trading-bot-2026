@@ -186,3 +186,24 @@ def test_broker_mode_needs_the_paper_account_and_auto_trade(ledger):  # noqa: F8
     eng.vp_sweep_paper(at(11, 15, 30))
     assert not broker.submitted and not ledger.open_trades()
     assert any("auto trade off" in (x.get("reason") or "") for x in ledger.get_kv(f"vps_paper:{DAY}")["signals"])
+
+
+def test_app_close_request_closes_only_that_trade_in_market_hours(ledger):  # noqa: F811
+    bars, _ = two_days()
+    eng, broker, market, _ = engine(ledger, bars, settings=Settings())
+    eng.vp_sweep_paper(at(11, 15, 30))
+    tid = ledger.open_trades()[0]["id"]
+    eng.clock = FixedClock(at(11, 16))
+    assert eng.close_requested(tid) == "done"
+    t = ledger.trade(tid)
+    assert t["status"] == "CLOSED" and t["exit_reason"] == "MANUAL_CLOSE" and broker.submitted[-1]["side"] == "sell"
+    assert eng.close_requested(tid) == "done" and eng.close_requested(99_999) == "done"
+
+
+def test_app_close_request_waits_for_the_market(ledger):  # noqa: F811
+    bars, _ = two_days()
+    eng, broker, *_ = engine(ledger, bars, settings=Settings())
+    eng.vp_sweep_paper(at(11, 15, 30))
+    tid = ledger.open_trades()[0]["id"]
+    eng.clock = FixedClock(at(16, 30))
+    assert eng.close_requested(tid) == "waiting" and ledger.trade(tid)["status"] == "OPEN"

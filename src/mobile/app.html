@@ -90,16 +90,56 @@
   .close { margin-top:18px; width:100%; padding:14px; border:0; border-radius:14px; background:var(--bg); color:var(--ink);
     font:inherit; font-weight:600; }
   .err { background:var(--downbg); color:var(--down); padding:12px 14px; border-radius:14px; margin-bottom:12px; font-size:14px; }
+
+  /* bottom tab bar */
+  .wrap { padding-bottom:calc(96px + env(safe-area-inset-bottom)); }
+  nav.tabs { position:fixed; left:0; right:0; bottom:0; z-index:5; display:flex; justify-content:center;
+    background:color-mix(in srgb, var(--card) 88%, transparent); backdrop-filter:saturate(1.6) blur(18px);
+    -webkit-backdrop-filter:saturate(1.6) blur(18px); border-top:1px solid var(--line);
+    padding:6px 8px calc(6px + env(safe-area-inset-bottom)); }
+  nav.tabs .in { display:flex; width:100%; max-width:560px; }
+  nav.tabs button { flex:1; border:0; background:none; color:var(--faint); font:inherit; font-size:11px; font-weight:600;
+    display:flex; flex-direction:column; align-items:center; gap:3px; padding:6px 0; cursor:pointer; }
+  nav.tabs button svg { width:24px; height:24px; }
+  nav.tabs button.on { color:var(--accent); }
+
+  /* charts */
+  .chart { margin:14px -6px 0; position:relative; touch-action:pan-y; }
+  .chart svg { display:block; width:100%; height:130px; overflow:visible; }
+  .chart .tip { position:absolute; top:-6px; font-size:12px; font-weight:600; color:var(--muted); white-space:nowrap;
+    transform:translateX(-50%); pointer-events:none; }
+  .chart .axis { display:flex; justify-content:space-between; color:var(--faint); font-size:11.5px; margin:4px 6px 0; }
+  .chart .note { color:var(--faint); font-size:12.5px; text-align:center; margin-top:4px; }
+  .spark { width:44px; height:22px; flex:none; }
+
+  /* filters, buttons, toast */
+  .chips { display:flex; gap:8px; margin:4px 0 12px; }
+  .chip { border:1px solid var(--line); background:var(--card); color:var(--muted); font:inherit; font-size:14px;
+    font-weight:600; padding:7px 14px; border-radius:999px; cursor:pointer; }
+  .chip.on { background:var(--ink); color:var(--bg); border-color:var(--ink); }
+  .danger { margin-top:18px; width:100%; padding:14px; border-radius:14px; border:1.5px solid var(--down);
+    background:transparent; color:var(--down); font:inherit; font-weight:650; cursor:pointer; }
+  .danger:disabled { opacity:.5; }
+  .notice { margin-top:16px; padding:12px 14px; border-radius:14px; background:var(--openbg); color:var(--open);
+    font-size:14px; }
+  .toast { position:fixed; left:16px; right:16px; bottom:calc(84px + env(safe-area-inset-bottom)); z-index:20;
+    max-width:528px; margin:0 auto; background:var(--ink); color:var(--bg); padding:12px 16px; border-radius:14px;
+    font-size:14px; opacity:0; transform:translateY(8px); transition:all .2s; pointer-events:none; }
+  .toast.on { opacity:1; transform:none; }
+  .sheet, .scrim { z-index:10; }
 </style>
 </head>
 <body>
 <div class="wrap" id="app"></div>
 <div class="scrim" id="scrim"></div>
 <div class="sheet" id="sheet" role="dialog" aria-modal="true"></div>
+<nav class="tabs" id="tabs"><div class="in"></div></nav>
+<div class="toast" id="toast" role="status"></div>
 <script>
 const COLORS = {fc:'#0f6b4f', gex_index:'#3156c4', gex_stock:'#7a4cc2', cs:'#c2782a', vps:'#1b8aa0', top20:'#b8456e'};
 const SHORT = {fc:'FC', gex_index:'GX', gex_stock:'GS', cs:'CS', vps:'VP', top20:'20'};
-let D = null, view = {name:'home'}, loading = false, error = '';
+const SVGNS = 'http://www.w3.org/2000/svg';
+let D = null, view = {name: 'home'}, loading = false, error = '', filter = 'all';
 
 const $ = (tag, attrs = {}, ...kids) => {
   const e = document.createElement(tag);
@@ -110,33 +150,96 @@ const $ = (tag, attrs = {}, ...kids) => {
   for (const k of kids.flat()) if (k != null) e.append(k.nodeType ? k : document.createTextNode(k));
   return e;
 };
+const S = (tag, attrs = {}) => { const e = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
 const tone = v => v > 0.004 ? 'up' : v < -0.004 ? 'down' : 'flat';
-const money = (v, sign = true) => {
-  if (v == null) return '—';
-  const s = '$' + Math.round(Math.abs(v)).toLocaleString('en-US');
-  return (v < 0 ? '−' : sign && v > 0 ? '+' : '') + s;
-};
+const money = (v, sign = true) => v == null ? '—'
+  : (v < 0 ? '−' : sign && v > 0 ? '+' : '') + '$' + Math.round(Math.abs(v)).toLocaleString('en-US');
 const pct = v => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(1) + '%';
-const dayName = iso => { if (!iso) return ''; const d = new Date(iso + 'T12:00:00');
+const dayName = iso => { if (!iso) return ''; const d = new Date(iso.slice(0, 10) + 'T12:00:00');
   return d.toLocaleDateString('en-US', {weekday: 'short', month: 'short', day: 'numeric'}); };
+const shortDay = iso => { const d = new Date(iso.slice(0, 10) + 'T12:00:00');
+  return d.toLocaleDateString('en-US', {month: 'short', day: 'numeric'}); };
 const chev = () => $('span', {class: 'chev'}, '›');
-const icon = path => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor');
-  s.setAttribute('stroke-width', '2'); s.setAttribute('stroke-linecap', 'round');
+const icon = (path, cls) => { const s = S('svg', {viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+  'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round'}); if (cls) s.setAttribute('class', cls);
   s.innerHTML = path; return s; };
-const REFRESH = '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>';
+const ICONS = {
+  refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
+  home: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h5v-6h4v6h5V9.5"/>',
+  strategies: '<rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/>',
+  trades: '<path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/>',
+};
+const cssVar = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 
+/* ---------- charts ---------- */
+function chart(points, base) {
+  const box = $('div', {class: 'chart'});
+  if (!points || points.length < 2) {
+    box.append($('div', {class: 'note'}, 'The graph starts with the first closed trade.'));
+    return box;
+  }
+  const W = 340, H = 130, P = 6;
+  const vs = points.map(p => p.v), lo = Math.min(...vs, base), hi = Math.max(...vs, base);
+  const span = hi - lo || 1;
+  const x = i => P + (W - 2 * P) * i / (points.length - 1);
+  const y = v => P + (H - 2 * P) * (1 - (v - lo) / span);
+  const last = vs[vs.length - 1], col = cssVar(last >= base ? '--up' : '--down');
+  const svg = S('svg', {viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none'});
+  const gid = 'g' + Math.random().toString(36).slice(2);
+  const defs = S('defs'), grad = S('linearGradient', {id: gid, x1: 0, y1: 0, x2: 0, y2: 1});
+  grad.append(S('stop', {offset: '0', 'stop-color': col, 'stop-opacity': '.22'}),
+              S('stop', {offset: '1', 'stop-color': col, 'stop-opacity': '0'}));
+  defs.append(grad); svg.append(defs);
+  const line = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.v).toFixed(1)}`).join('');
+  svg.append(S('line', {x1: P, x2: W - P, y1: y(base), y2: y(base), stroke: cssVar('--line'), 'stroke-width': 1,
+                        'stroke-dasharray': '3 4', 'vector-effect': 'non-scaling-stroke'}));
+  svg.append(S('path', {d: `${line}L${x(points.length - 1)},${H}L${x(0)},${H}Z`, fill: `url(#${gid})`}));
+  svg.append(S('path', {d: line, fill: 'none', stroke: col, 'stroke-width': 2.2, 'stroke-linejoin': 'round',
+                        'vector-effect': 'non-scaling-stroke'}));
+  const dot = S('circle', {r: 4, fill: col, stroke: cssVar('--card'), 'stroke-width': 2, opacity: 0,
+                           'vector-effect': 'non-scaling-stroke'});
+  svg.append(dot);
+  const tip = $('div', {class: 'tip'});
+  const show = i => { dot.setAttribute('cx', x(i)); dot.setAttribute('cy', y(points[i].v)); dot.setAttribute('opacity', 1);
+    const r = box.getBoundingClientRect(); tip.style.left = Math.min(Math.max(x(i) / W * r.width, 50), r.width - 50) + 'px';
+    tip.textContent = `${money(points[i].v, false)} · ${shortDay(points[i].t)}`; };
+  const hide = () => { dot.setAttribute('opacity', 0); tip.textContent = ''; };
+  const at = e => { const r = svg.getBoundingClientRect();
+    return Math.round(Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1) * (points.length - 1)); };
+  svg.addEventListener('pointerdown', e => show(at(e)));
+  svg.addEventListener('pointermove', e => { if (e.pointerType === 'mouse' || e.buttons) show(at(e)); });
+  svg.addEventListener('pointerleave', hide); svg.addEventListener('pointerup', () => setTimeout(hide, 1200));
+  box.append(tip, svg, $('div', {class: 'axis'}, $('span', {}, shortDay(points[0].t)),
+                         $('span', {}, shortDay(points[points.length - 1].t))));
+  return box;
+}
+
+function spark(points, base) {
+  const svg = S('svg', {class: 'spark', viewBox: '0 0 56 24', preserveAspectRatio: 'none'});
+  if (!points || points.length < 2) {
+    svg.append(S('line', {x1: 2, x2: 54, y1: 12, y2: 12, stroke: cssVar('--line'), 'stroke-width': 2})); return svg; }
+  const vs = points.map(p => p.v), lo = Math.min(...vs, base), hi = Math.max(...vs, base), span = hi - lo || 1;
+  const d = points.map((p, i) => `${i ? 'L' : 'M'}${(2 + 52 * i / (points.length - 1)).toFixed(1)},` +
+                                 `${(2 + 20 * (1 - (p.v - lo) / span)).toFixed(1)}`).join('');
+  svg.append(S('path', {d, fill: 'none', stroke: cssVar(vs[vs.length - 1] >= base ? '--up' : '--down'),
+                        'stroke-width': 1.8, 'stroke-linejoin': 'round', 'vector-effect': 'non-scaling-stroke'}));
+  return svg;
+}
+
+/* ---------- rows ---------- */
 function badge(key) { return $('div', {class: 'badge', style: `background:${COLORS[key] || '#888'}`}, SHORT[key] || '·'); }
 
-function strategyRow(s) {
+function strategyRow(s, withSpark) {
   const meta = s.trades || s.open
     ? [s.trades ? `${s.trades} trade${s.trades === 1 ? '' : 's'}` : null,
-       s.trades ? `${Math.round(100 * s.wins / s.trades)}% wins` : null, s.open ? `${s.open} open` : null]
+       s.trades && !withSpark ? `${Math.round(100 * s.wins / s.trades)}% wins` : null, s.open ? `${s.open} open` : null]
         .filter(Boolean).join(' · ')
     : 'No trades yet';
   return $('button', {class: 'row', onclick: () => go({name: 'strategy', key: s.key})},
     badge(s.key),
     $('div', {class: 'main'}, $('div', {class: 'title'}, s.label), $('div', {class: 'meta'}, meta)),
+    withSpark ? spark(s.curve, D.capital) : null,
     $('div', {class: 'right'}, $('div', {class: `amt num ${tone(s.pnl)}`}, money(s.pnl)),
       $('div', {class: `pct num ${tone(s.pnl)}`}, pct(s.return_pct))),
     chev());
@@ -144,7 +247,7 @@ function strategyRow(s) {
 
 function tradeRow(t) {
   const right = t.status === 'OPEN'
-    ? $('span', {class: 'pill open'}, 'Open')
+    ? $('span', {class: 'pill open'}, t.close_pending ? 'Closing' : 'Open')
     : $('div', {class: `amt num ${tone(t.pnl)}`}, money(t.pnl));
   return $('button', {class: 'row', onclick: () => openTrade(t)},
     badge(t.sleeve),
@@ -153,18 +256,17 @@ function tradeRow(t) {
     $('div', {class: 'right'}, right), chev());
 }
 
-function list(rows, emptyText) {
-  return $('div', {class: 'list'}, rows.length ? rows : $('div', {class: 'empty'}, emptyText));
-}
+const list = (rows, emptyText) => $('div', {class: 'list'}, rows.length ? rows : $('div', {class: 'empty'}, emptyText));
 
 function header(title, withLogo) {
-  const btn = $('button', {class: 'iconbtn' + (loading ? ' spin' : ''), 'aria-label': 'Refresh', onclick: load},
-                icon(REFRESH));
-  return $('header', {}, $('h1', {}, withLogo ? $('img', {src: '/icon-192.png', alt: ''}) : null, title), btn);
+  return $('header', {}, $('h1', {}, withLogo ? $('img', {src: '/icon-192.png', alt: ''}) : null, title),
+    $('button', {class: 'iconbtn' + (loading ? ' spin' : ''), 'aria-label': 'Refresh', onclick: load}, icon(ICONS.refresh)));
 }
 
+/* ---------- screens ---------- */
 function home() {
-  const t = D.total;
+  const t = D.total, open = D.trades.filter(x => x.status === 'OPEN');
+  const recent = D.trades.filter(x => x.status !== 'OPEN').slice(0, 5);
   return [
     header(D.app, true),
     error ? $('div', {class: 'err'}, error) : null,
@@ -173,56 +275,109 @@ function home() {
       $('div', {class: `big num ${tone(t.pnl)}`}, money(t.pnl)),
       $('div', {class: 'sub'},
         $('span', {class: `pill num ${tone(t.pnl)}`}, pct(t.return_pct)),
-        $('span', {class: `pill num ${tone(t.today)}`}, 'Today ' + money(t.today)),
-        t.open ? $('span', {class: 'pill open'}, `${t.open} open`) : null)),
-    $('h2', {}, 'Strategies'),
-    list(D.strategies.map(strategyRow), ''),
-    $('h2', {}, 'Trades'),
-    list(D.trades.slice(0, 30).map(tradeRow), `No trades since ${D.start} yet.`),
+        $('span', {class: `pill num ${tone(t.today)}`}, 'Today ' + money(t.today))),
+      chart(t.curve, D.capital * D.strategies.length)),
+    open.length ? $('h2', {}, `Open now · ${open.length}`) : null,
+    open.length ? list(open.map(tradeRow), '') : null,
+    $('h2', {}, 'Latest results'),
+    list(recent.map(tradeRow), `No closed trades since ${D.start} yet.`),
     $('div', {class: 'foot'}, `Updated ${D.as_of} · `, $('a', {href: '/logout'}, 'Log out')),
   ];
+}
+
+function strategies() {
+  const best = [...D.strategies].sort((a, b) => b.return_pct - a.return_pct);
+  return [header('Strategies'),
+    $('div', {class: 'meta', style: 'margin:-6px 4px 12px'}, `Each started with ${money(D.capital, false)} on ${D.start}. Best first.`),
+    list(best.map(s => strategyRow(s, true)), '')];
+}
+
+function trades() {
+  const pick = {all: () => true, open: x => x.status === 'OPEN', closed: x => x.status !== 'OPEN'}[filter];
+  const rows = D.trades.filter(pick);
+  const chip = (k, label) => $('button', {class: 'chip' + (filter === k ? ' on' : ''),
+    onclick: () => { filter = k; render(); }}, label);
+  return [header('Trades'),
+    $('div', {class: 'chips'}, chip('all', 'All'), chip('open', 'Open'), chip('closed', 'Closed')),
+    list(rows.map(tradeRow), filter === 'open' ? 'Nothing open right now.' : `No trades since ${D.start} yet.`)];
 }
 
 function strategy(key) {
   const s = D.strategies.find(x => x.key === key);
   if (!s) return home();
-  const trades = D.trades.filter(x => x.sleeve === key);
   const stat = (k, v, cls = '') => $('div', {class: 'stat'}, $('div', {class: 'k'}, k), $('div', {class: `v num ${cls}`}, v));
   return [
-    $('button', {class: 'back', onclick: () => history.back()}, '‹ ', D.app),
+    $('button', {class: 'back', onclick: () => history.back()}, '‹ Back'),
     $('section', {class: 'hero'},
       $('div', {class: 'label'}, s.label),
       $('div', {class: `big num ${tone(s.pnl)}`}, money(s.pnl)),
       $('div', {class: 'sub'}, $('span', {class: `pill num ${tone(s.pnl)}`}, pct(s.return_pct) + ' on ' + money(D.capital, false)),
-        s.open ? $('span', {class: 'pill open'}, `${s.open} open`) : null)),
+        s.open ? $('span', {class: 'pill open'}, `${s.open} open`) : null),
+      chart(s.curve, D.capital)),
     $('div', {class: 'stats'},
       stat('Balance', money(s.equity, false)),
       stat('Win rate', s.trades ? Math.round(100 * s.wins / s.trades) + '%' : '—'),
       stat('Trades', String(s.trades)),
       stat('Worst drop', s.drawdown_pct ? pct(s.drawdown_pct) : '—', s.drawdown_pct ? 'down' : '')),
     $('h2', {}, 'Trades'),
-    list(trades.map(tradeRow), 'No trades yet.'),
+    list(D.trades.filter(x => x.sleeve === key).map(tradeRow), 'No trades yet.'),
   ];
+}
+
+const TABS = [['home', 'Home'], ['strategies', 'Strategies'], ['trades', 'Trades']];
+function tabs() {
+  const tab = view.name === 'strategy' ? (view.from || 'strategies') : view.name;
+  document.querySelector('#tabs .in').replaceChildren(...TABS.map(([k, label]) =>
+    $('button', {class: tab === k ? 'on' : '', onclick: () => switchTab(k)}, icon(ICONS[k]), label)));
 }
 
 function render() {
   const app = document.getElementById('app');
+  tabs();
   if (!D) { app.replaceChildren(header('{{APP_NAME}}', true),
               error ? $('div', {class: 'err'}, error) : $('div', {class: 'empty'}, 'Loading…')); return; }
-  app.replaceChildren(...(view.name === 'strategy' ? strategy(view.key) : home()).filter(Boolean));
+  const screen = {home, strategies, trades}[view.name];
+  app.replaceChildren(...(view.name === 'strategy' ? strategy(view.key) : screen()).filter(Boolean));
 }
 
+/* ---------- trade sheet + close ---------- */
 const sheet = document.getElementById('sheet'), scrim = document.getElementById('scrim');
+function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('on');
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), 4000); }
+
+async function closeTrade(t, btn) {
+  if (!confirm(`Close ${t.headline} now?\n\nThe bot sells it at the market price at its next check.`)) return;
+  btn.disabled = true; btn.textContent = 'Sending…';
+  try {
+    const r = await fetch('/api/close', {method: 'POST', headers: {'Content-Type': 'application/json',
+      'X-Requested-With': 'edge-lab'}, body: JSON.stringify({id: t.id})});
+    if (r.status === 401) { location.replace('/'); return; }
+    const j = await r.json();
+    if (r.ok) { t.close_pending = true; openTrade(t, false); load(); }
+    else { toast(j.message || 'Could not close.'); btn.disabled = false; btn.textContent = 'Close now'; }
+  } catch { toast('No connection. Try again.'); btn.disabled = false; btn.textContent = 'Close now'; }
+}
+
 function openTrade(t, push = true) {
-  const amt = t.status === 'OPEN' ? $('div', {class: 'big'}, $('span', {class: 'pill open'}, 'Open'))
-                                  : $('div', {class: `big num ${tone(t.pnl)}`}, money(t.pnl));
+  const amt = t.status === 'OPEN'
+    ? $('div', {class: 'big'}, $('span', {class: 'pill open'}, t.close_pending ? 'Closing' : 'Open'))
+    : $('div', {class: `big num ${tone(t.pnl)}`}, money(t.pnl));
+  let action = null;
+  if (t.status === 'OPEN' && t.close_pending) {
+    action = $('div', {class: 'notice'}, 'Close requested. The bot closes it at its next check — within about 30 seconds while the market is open, otherwise at the next open.');
+  } else if (t.status === 'OPEN') {
+    const btn = $('button', {class: 'danger'}, 'Close now');
+    btn.addEventListener('click', () => closeTrade(t, btn));
+    action = btn;
+  }
   sheet.replaceChildren(
     $('div', {class: 'grab'}),
     $('h3', {}, t.headline),
     $('div', {class: 'meta'}, [dayName(t.date), t.time].filter(Boolean).join(' · ')),
     amt,
     $('dl', {class: 'dl'}, t.details.map(d => $('div', {}, $('dt', {}, d.label), $('dd', {class: 'num'}, d.value)))),
-    $('button', {class: 'close', onclick: () => history.back()}, 'Close'));
+    action,
+    $('button', {class: 'close', onclick: () => history.back()}, 'Done'));
   sheet.scrollTop = 0; sheet.classList.add('on'); scrim.classList.add('on');
   if (push) history.pushState({...view, trade: t.id}, '');
 }
@@ -232,12 +387,16 @@ let y0 = null;
 sheet.addEventListener('touchstart', e => { y0 = sheet.scrollTop <= 0 ? e.touches[0].clientY : null; }, {passive: true});
 sheet.addEventListener('touchend', e => { if (y0 != null && e.changedTouches[0].clientY - y0 > 80) history.back(); y0 = null; });
 
-function go(v) { view = v; history.pushState(v, ''); render(); window.scrollTo(0, 0); }
+/* ---------- navigation ---------- */
+function go(v) { v = {...v, from: view.name === 'strategy' ? view.from : view.name};
+  view = v; history.pushState(v, ''); render(); window.scrollTo(0, 0); }
+function switchTab(k) { if (sheet.classList.contains('on')) closeSheet();
+  view = {name: k}; history.replaceState(view, ''); render(); window.scrollTo(0, 0); }
 window.addEventListener('popstate', e => {
   const st = e.state || {name: 'home'};
   closeSheet();
   if (st.trade && D) { const t = D.trades.find(x => x.id === st.trade); if (t) openTrade(t, false); }
-  if (st.name !== view.name || st.key !== view.key) { view = {name: st.name, key: st.key}; render(); }
+  if (st.name !== view.name || st.key !== view.key) { view = {name: st.name, key: st.key, from: st.from}; render(); }
 });
 
 async function load() {
@@ -255,6 +414,7 @@ history.replaceState({name: 'home'}, '');
 load();
 setInterval(() => { if (document.visibilityState === 'visible') load(); }, 60000);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') load(); });
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
 </script>
 </body>

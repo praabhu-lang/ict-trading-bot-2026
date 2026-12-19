@@ -50,7 +50,7 @@ LIVE_BROKER = "alpaca_live"             # the real-money account of the single-s
 from .risk_agent import Gate, account_gate, flatten_time, open_risk, reserve_room, session_gate, size_option, size_stock
 
 log = logging.getLogger(__name__)
-URGENT_EXITS = {"STOP_LOSS", "SIGNAL_INVALIDATED", "MANUAL_FLATTEN", "OPTION_STOP"}   # EOD has 15 min: it works the mid first
+URGENT_EXITS = {"STOP_LOSS", "SIGNAL_INVALIDATED", "MANUAL_FLATTEN", "OPTION_STOP", "MANUAL_CLOSE"}   # EOD has 15 min: it works the mid first
 SCAN_DELAY_SECONDS = 20
 SHOCK_TTL = timedelta(minutes=30)       # market-wide news check, shared across engine runs (Tavily credits)  # let the data vendor finalize the bar that just closed
 VOL_FIRST, VOL_LAST = dtime(10, 0), dtime(14, 30)   # stock debate slice: new entries (ET)
@@ -315,11 +315,13 @@ class TradingEngine:
                 "CLOSED_AT_BROKER (price unknown - check broker)")
 
     # ----------------------------------------------------------------- exits
-    def manage_exits(self, now: datetime, force_reason: str | None = None) -> None:
+    def manage_exits(self, now: datetime, force_reason: str | None = None, only_ids: set | None = None) -> None:
         if not is_trading_day(now.date()) or now < market_open_dt(now.date()):
             return
         flatten_at = flatten_time(now, self.s)
         for t in self.ledger.open_trades():
+            if only_ids is not None and t["id"] not in only_ids:
+                continue
             br = self._broker_for(t)
             if br is None:
                 continue       # its account is not connected this run; reconcile() already alerted
@@ -419,6 +421,19 @@ class TradingEngine:
 
     def flatten_all(self, reason: str = "MANUAL_FLATTEN") -> None:
         self.manage_exits(self.clock.now(), force_reason=reason)
+
+    def close_requested(self, trade_id: int) -> str:
+        """A "Close now" from the phone app (control.json close_requests): close this one bot trade through the
+        normal exit path. Returns done (not open any more), waiting (market closed: try again later) or retry."""
+        t = self.ledger.trade(trade_id)
+        if not t or t.get("status") != "OPEN":
+            return "done"
+        now = self.clock.now()
+        if not is_trading_day(now.date()) or not (market_open_dt(now.date()) <= now <= market_close_dt(now.date())):
+            return "waiting"
+        self.ledger.log("WARN", f"App close request for trade {trade_id} ({t['symbol']})")
+        self.manage_exits(now, force_reason="MANUAL_CLOSE", only_ids={trade_id})
+        return "done" if self.ledger.trade(trade_id).get("status") != "OPEN" else "retry"
 
     # ------------------------------------------------- broker-held option stops
     def _protect_option(self, trade_id: int, symbol: str, qty: float, stop_price: float,

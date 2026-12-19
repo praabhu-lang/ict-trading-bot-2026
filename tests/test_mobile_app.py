@@ -115,3 +115,68 @@ def test_server_login_then_data(server):
     assert b'id="app"' in body
     assert get(server + "/manifest.webmanifest")[0] == 200 and get(server + "/apple-touch-icon.png")[0] == 200
     assert get(server + "/nope")[0] == 404
+
+
+def test_curve_starts_at_capital_and_steps_by_closed_trades():
+    out = ma.build(TRADES, Settings(sleeve_start="2026-12-21"), date(2026, 12, 22), {"2": "x"})
+    assert [p["v"] for p in out["total"]["curve"]] == [60_000, 60_100, 60_020]       # one point per closed trade
+    vps = next(s for s in out["strategies"] if s["key"] == "vps")
+    assert [p["v"] for p in vps["curve"]] == [10_000, 10_100]
+    assert next(t for t in out["trades"] if t["id"] == 2)["close_pending"] is True
+    assert next(t for t in out["trades"] if t["id"] == 1)["close_pending"] is False
+
+
+class CloseData(FakeData):
+    def __init__(self):
+        self.asked = []
+
+    def request_close(self, tid):
+        self.asked.append(tid)
+        return (tid == 2), ("Close requested." if tid == 2 else "This trade is not open any more.")
+
+
+def test_close_endpoint_needs_login_and_the_app_header(server_close):
+    base, data = server_close
+    req = lambda body, headers: urllib.request.Request(base + "/api/close", data=body, method="POST", headers=headers)
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req(b'{"id": 2}', {"X-Requested-With": "edge-lab"}))
+    assert e.value.code == 401 and not data.asked                          # no cookie
+    cookie = f"{ma.COOKIE}={ma.Auth(SECRET).token()}"
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req(b'{"id": 2}', {"Cookie": cookie}))
+    assert e.value.code == 401 and not data.asked                          # no app header (cross-site form)
+    with urllib.request.urlopen(req(b'{"id": 2}', {"Cookie": cookie, "X-Requested-With": "edge-lab"})) as r:
+        assert json.loads(r.read())["ok"] is True
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req(b'{"id": 1}', {"Cookie": cookie, "X-Requested-With": "edge-lab"}))
+    assert e.value.code == 409 and data.asked == [2, 1]
+
+
+@pytest.fixture
+def server_close():
+    data = CloseData()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ma.make_handler(ma.Auth(SECRET), data))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}", data
+    srv.shutdown()
+
+
+def test_request_close_writes_control_json_only_for_open_trades():
+    class Store:
+        def __init__(self):
+            self.objs = {"control.json": {"reserve_capital": 40000.0}}
+
+        def read_json(self, name, default=None):
+            return self.objs.get(name, default)
+
+        def update_json(self, name, mutate, default=None, retries=5):
+            self.objs[name] = mutate(self.objs.get(name, default))
+
+    d = ma.Data.__new__(ma.Data)
+    d.store, d.lock, d.at, d.cache = Store(), threading.Lock(), 0.0, None
+    d._load = lambda: ma.build(TRADES, Settings(sleeve_start="2026-12-21"), date(2026, 12, 22))
+    assert d.request_close(1)[0] is False and "close_requests" not in d.store.objs["control.json"]
+    ok, msg = d.request_close(2)
+    assert ok and "next check" in msg
+    c = d.store.objs["control.json"]
+    assert list(c["close_requests"]) == ["2"] and c["reserve_capital"] == 40000.0
