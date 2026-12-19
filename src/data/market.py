@@ -93,6 +93,13 @@ class MarketData:
         self._cache: dict[tuple, tuple[float, object]] = {}
         self.health: dict[str, str] = {}
 
+    def option_trades_source(self):
+        """Historical option trades with OPRA conditions (Alpaca), or None without Alpaca keys."""
+        if self.alpaca_options is None:
+            return None
+        from .opra_flow import AlpacaOptionTrades
+        return AlpacaOptionTrades.from_chains(self.alpaca_options)
+
     @classmethod
     def from_env(cls, store) -> "MarketData":
         from .gexbot import GexbotClient

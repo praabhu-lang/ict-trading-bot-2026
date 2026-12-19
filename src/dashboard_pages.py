@@ -842,3 +842,55 @@ def research_page(research: dict) -> None:
         st.dataframe(spans, hide_index=True, width="stretch")
     st.markdown("**Last 30 signals**")
     st.dataframe(pd.DataFrame(research.get("last_trades") or []), hide_index=True, width="stretch")
+
+
+# ------------------------------------------------------------------------------------ OPRA multi-leg flow
+def _legs_text(legs_json: str) -> str:
+    import json
+    try:
+        legs = json.loads(legs_json)
+    except (TypeError, ValueError):
+        return ""
+    side = {"BUY": "+", "SELL": "-"}
+    return " / ".join(f"{side.get(lg.get('side'), '')}{lg.get('size')} {lg.get('strike'):g}{lg.get('right')} "
+                      f"{(lg.get('expiry') or '')[5:]} @{lg.get('price')}" for lg in legs)
+
+
+def flow_panel(led, settings, today: date) -> None:
+    """Institutional multi-leg flow (src/strategy/flow_filter.py), read-only: what structures traded today."""
+    from src.strategy import flow_filter as ff
+
+    st.subheader("Multi-leg option flow (OPRA packages)")
+    if led is None:
+        st.info("Ledger not available.")
+        return
+    if not settings.flow_watch:
+        st.caption("Off (settings.flow_watch).")
+        return
+    cursor = led.get_kv(f"flow_cursor:{today.isoformat()}")
+    st.caption(f"SPY/QQQ complex prints (conditions {settings.flow_codes}), ±{settings.flow_strikes} strikes, next 2 "
+               f"expiries; 16 min delayed (free data plan), classified through "
+               f"{datetime.fromisoformat(cursor).astimezone(ET):%H:%M} ET." if cursor else
+               "No windows classified yet today (trades arrive 16 min delayed).")
+    st.caption("Sides come from NBBO quotes at the print; Alpaca has no historical option quotes, so most packages "
+               "show side confidence NONE and bias from structure only (spreads UNKNOWN, vol structures NEUTRAL_VOL).")
+    for tk in settings.flow_tickers:
+        rows = [r for r in ff.summarize_institutional_flow(today, tk, led.conn) if r.structure_type != "SINGLE_LEG"]
+        st.markdown(f"**{tk}**")
+        if not rows:
+            st.caption("No multi-leg packages yet.")
+            continue
+        df = pd.DataFrame([{"Structure": r.structure_type, "Bias": r.directional_bias, "Expiry": r.bucket,
+                            "Packages": r.packages, "Notional": r.total_notional,
+                            "Signed (debit +)": r.signed_notional, "Side known": r.high_confidence} for r in rows])
+        st.dataframe(df, hide_index=True, width="stretch",
+                     column_config={"Notional": st.column_config.NumberColumn(format="$%,.0f"),
+                                    "Signed (debit +)": st.column_config.NumberColumn(format="$%,.0f")})
+        big = ff.largest_packages(led.conn, today, tk, limit=10)
+        if big:
+            st.dataframe(pd.DataFrame([{
+                "Time": datetime.fromisoformat(b["timestamp"]).astimezone(ET).strftime("%H:%M:%S"),
+                "Structure": b["structure_type"], "Bias": b["directional_bias"], "Side": b["side_confidence"],
+                "Code": b["opra_codes"], "Exch": b["exchange_id"], "Notional": b["total_notional"],
+                "Legs": _legs_text(b["legs_json"])} for b in big]), hide_index=True, width="stretch",
+                column_config={"Notional": st.column_config.NumberColumn(format="$%,.0f")})

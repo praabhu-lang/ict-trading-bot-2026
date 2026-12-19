@@ -8,6 +8,8 @@ strategy's monitor.
    -> chain_snapshots
 3b. housekeeping: ledger gex_levels older than LEDGER_GEX_DAYS -> market DB, ledger prune; raw chains older than
    market_db.RAW_CHAIN_DAYS rolled up per strike (gex_strikes); incremental vacuum
+3b'. OPRA multi-leg package flow: finish today's windows the engine did not reach (trades are 16 min delayed and
+   the engine stops at the close) and drop packages older than Settings.flow_keep_days (ledger flow_packages)
 3c. replay the GEX ideas tab over the saved chains (src/backtest_gex_ideas.py, incremental: only new ticker-days)
    -> research/gex_ideas_backtest.json (dashboard GEX tab; weekly email on Fridays); with the engine's live paper
    log it learns the per-setup scorecard and on/off gate (src/strategy/gex_learn.py) -> ledger kv 'gex_gate'
@@ -134,6 +136,38 @@ def smart_rule_research(today: date) -> tuple[list[dict], dict]:
     return shadow, summary
 
 
+def flow_catch_up(market, ledger_fn, today: date, settings=None) -> dict:
+    """Classify the rest of today's OPRA multi-leg packages (from the engine's cursor to 16:15 ET) and prune."""
+    from .core.clock import is_trading_day, market_close_dt, market_open_dt
+    from .core.settings import Settings
+    from .data import opra_flow as flow
+    from .strategy import flow_filter as ff
+
+    s = settings or Settings()
+    out: dict = {}
+    source = market.option_trades_source() if hasattr(market, "option_trades_source") else None
+
+    def run(led):
+        if s.flow_watch and source is not None and is_trading_day(today):
+            key = f"flow_cursor:{today.isoformat()}"
+            start = datetime.fromisoformat(led.get_kv(key)) if led.get_kv(key) else market_open_dt(today)
+            end = market_close_dt(today) + timedelta(minutes=15)
+            if start < end:
+                prices = market.live_prices(list(s.flow_tickers))
+                out["stored"] = flow.collect_window(led.conn, source, s.flow_tickers,
+                                                    lambda t: (prices.get(t) or {}).get("price"), today, start, end,
+                                                    codes=set(s.flow_codes), strikes=s.flow_strikes,
+                                                    min_notional=s.flow_min_notional)
+                led.set_kv(key, end.isoformat())
+        cutoff = today - timedelta(days=s.flow_keep_days)
+        out["pruned"] = ff.prune_packages(led.conn, cutoff)
+        led.conn.execute("DELETE FROM kv WHERE key LIKE 'flow_cursor:%' AND key < ?", (f"flow_cursor:{cutoff}",))
+        led.conn.commit()
+
+    ledger_fn(run)
+    return out
+
+
 def run_nightly(store, market, ledger_fn, today: date) -> dict:
     """ledger_fn(callback) runs callback(ledger) with the engine lock held and uploads the ledger afterwards."""
     _, _, mdb = _research_modules()
@@ -175,6 +209,12 @@ def run_nightly(store, market, ledger_fn, today: date) -> dict:
     except Exception as exc:  # noqa: BLE001
         log.exception("nightly research failed")
         report["research"] = f"FAILED: {exc}"[:300]
+    try:
+        from .app import load_settings
+        report["flow"] = flow_catch_up(market, ledger_fn, today, load_settings(store))
+    except Exception as exc:  # noqa: BLE001
+        log.exception("flow catch-up failed")
+        report["flow"] = f"FAILED: {exc}"[:300]
     try:
         cutoff = today - timedelta(days=LEDGER_GEX_DAYS)
 

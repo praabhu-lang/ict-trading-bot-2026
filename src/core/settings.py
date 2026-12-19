@@ -218,6 +218,17 @@ class Settings:
     # --- Top-20 confluence options book, PAPER ONLY (src/strategy/top20.py; Dec 18 2026, user's request) ---
     top20_paper: bool = True
 
+    # --- OPRA multi-leg package flow (src/data/opra_flow.py -> src/strategy/flow_filter.py; Dec 19 2026) ---
+    # Read-only: classifies SPY/QQQ complex prints (verticals, condors, straddles...) into ledger table
+    # flow_packages for the dashboard. No orders, no strategy decisions use it yet.
+    flow_watch: bool = True
+    flow_tickers: list[str] = field(default_factory=lambda: ["SPY", "QQQ"])
+    flow_codes: str = "fghijlmtknopqrs"  # OPRA conditions kept (all multi-leg + stock-tied; spec scope = "mptgh")
+    flow_strikes: int = 20               # +- $1 strikes around spot, next 2 expiries
+    flow_min_notional: float = 25_000.0  # multi-leg packages at least this premium (Dec 18: ~420 of ~29k kept)
+    flow_every_minutes: int = 5          # fetch window size; trades are 16 min delayed on the free data plan
+    flow_keep_days: int = 10             # ledger retention (the dashboard downloads the ledger)
+
     # --- VRZ universe scan as PAPER trades while first_candle is the strategy (simulated stock trades) ---
     vrz_paper: bool = False              # off 2026-12-14: -$353 over 20 since Jun 4 (paper review)
 

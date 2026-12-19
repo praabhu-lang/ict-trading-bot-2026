@@ -294,6 +294,7 @@ with tab_gex:
         gex_tab.gex_page(market, news, get_ledger(), Clock().now(), gex_replay())
 
     gex_live()
+    pages.flow_panel(get_ledger(), settings, today)
 
 with tab_how:
     pages.how_page(settings, research_summary())

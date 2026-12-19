@@ -26,6 +26,7 @@ from ..core.clock import ET, Clock, is_trading_day, market_close_dt, market_open
 from ..core.events import CPI_RELEASE_DAYS, FOMC_DECISION_DAYS, EventCalendar, fomc_adjacent
 from ..core.ledger import Ledger
 from ..core.settings import OPTIONS_ONLY, Settings, live_trading_allowed
+from ..data import opra_flow as flow
 from ..data.market import BAR_MINUTES, MarketData
 from ..data.models import MarketDataUnavailable
 from ..strategy import credit_spread as cs
@@ -120,7 +121,7 @@ class TradingEngine:
         for step in (self.reconcile, lambda: self.manage_exits(now), lambda: self.fomc_paper(now),
                      lambda: self.last45_paper(now), lambda: self.qqq_fade_paper(now),
                      lambda: self.vrz_paper_manage(now), lambda: self.gex_ideas(now, scan), lambda: self.cs_late(now),
-                     lambda: self.top20_paper(now),
+                     lambda: self.top20_paper(now), lambda: self.flow_watch(now),
                      lambda: self.vol_debate_trade(now, scan)):
             try:
                 step()
@@ -1515,6 +1516,34 @@ class TradingEngine:
         else:
             return
         self.ledger.set_kv(key, day)
+
+    def flow_watch(self, now: datetime) -> dict | None:
+        """OPRA multi-leg package flow (read-only): every flow_every_minutes, classify the SPY/QQQ complex prints
+        of the next delayed window into ledger table flow_packages; kv flow_cursor:<date> = last window end."""
+        s = self.s
+        d = now.date()
+        if not s.flow_watch or not is_trading_day(d):
+            return None
+        getter = getattr(self.market, "option_trades_source", None)
+        source = getter() if getter else None
+        if source is None:
+            self.status["flow"] = "no Alpaca option data"
+            return None
+        key = f"flow_cursor:{d.isoformat()}"
+        open_ = market_open_dt(d)
+        cursor = datetime.fromisoformat(self.ledger.get_kv(key)) if self.ledger.get_kv(key) else open_
+        # at most 30 min of trades per cycle (a whole missed day takes ~2 min: exit management must not wait)
+        end = min(now - flow.FREE_PLAN_DELAY, market_close_dt(d) + timedelta(minutes=15), cursor + timedelta(minutes=30))
+        if end - cursor < timedelta(minutes=s.flow_every_minutes):
+            return None
+        prices = self.market.live_prices(list(s.flow_tickers))
+        done = flow.collect_window(self.ledger.conn, source, s.flow_tickers,
+                                   lambda t: (prices.get(t) or {}).get("price"), d, cursor, end,
+                                   codes=set(s.flow_codes), strikes=s.flow_strikes,
+                                   min_notional=s.flow_min_notional)
+        self.ledger.set_kv(key, end.isoformat())
+        self.status["flow"] = {"through": end.astimezone(ET).strftime("%H:%M"), **done}
+        return done
 
     def _t20_add(self, recs: list[dict]) -> None:
         if recs:
