@@ -1,0 +1,117 @@
+"""Phone app (src/mobile_app.py): login, read-only data, trade details in plain words."""
+import json
+import threading
+import urllib.error
+import urllib.request
+from datetime import date
+from http.server import ThreadingHTTPServer
+
+import pyotp
+import pytest
+
+from src import mobile_app as ma
+from src.core.settings import Settings
+
+SECRET = pyotp.random_base32()
+
+
+def tr(i, notes, pnl, status="CLOSED", underlying="SPY", symbol="SPY261222P00590000", entry=1.5, exit_=2.0, **kw):
+    return {"id": i, "notes": notes, "realized_pnl": pnl, "status": status, "underlying": underlying,
+            "symbol": symbol, "qty": 2, "entry_price": entry, "exit_price": exit_ if status == "CLOSED" else None,
+            "direction": "bear", "trade_date": "2026-12-22", "opened_at": "2026-12-22T15:05:00+00:00",
+            "closed_at": "2026-12-22T17:35:00+00:00" if status == "CLOSED" else None,
+            "exit_reason": "TARGET_VWAP" if status == "CLOSED" else None, "underlying_stop": 591.2,
+            "underlying_target": 588.0, "signal_score": 4, **kw}
+
+
+TRADES = [tr(1, "vp_sweep|side=short|stop=591.2|level=pVAH 590.5", 100.0),
+          tr(2, "top20|book=base|kind=credit|short=AAPL261226P00240000|or_hi=1|or_lo=0", None, status="OPEN",
+             underlying="AAPL", symbol="AAPL261226P00235000", entry=-1.2),
+          tr(3, "cspread|long=SPY261222C00600000|short_k=598", -80.0, symbol="SPY261222C00598000", entry=0.4, exit_=0.8),
+          tr(4, "imported|manual", 999.0),
+          tr(5, "vp_sweep|side=long", -500.0, trade_date="2026-12-18")]
+
+
+def test_auth_codes_cookie_and_lockout():
+    now = [1_800_000_000.0]
+    a = ma.Auth(SECRET, clock=lambda: now[0])
+    good = pyotp.TOTP(SECRET).at(now[0])
+    assert a.code_ok(good) == (True, "")
+    tok = a.token()
+    assert a.valid(tok) and not a.valid(tok[:-1] + ("0" if tok[-1] != "0" else "1")) and not a.valid(None)
+    now[0] += ma.SESSION_DAYS * 86400 + 1
+    assert not a.valid(tok)                                             # expired
+    for _ in range(ma.MAX_FAILED):
+        assert a.code_ok("000000")[0] is False
+    assert "Too many" in a.code_ok(pyotp.TOTP(SECRET).at(now[0]))[1]   # locked even for a good code
+
+
+def test_build_counts_only_sleeve_trades_since_the_start():
+    out = ma.build(TRADES, Settings(sleeve_start="2026-12-21"), date(2026, 12, 22))
+    assert [t["id"] for t in out["trades"]] == [2, 3, 1]                # open first, then newest closed
+    vps = next(s for s in out["strategies"] if s["key"] == "vps")
+    assert vps["pnl"] == 100.0 and vps["trades"] == 1 and vps["return_pct"] == 1.0
+    assert out["total"]["pnl"] == 20.0 and out["total"]["open"] == 1 and out["capital"] == 10_000
+
+
+def test_trade_details_are_plain_words():
+    v = ma.trade_view(TRADES[0])
+    d = {x["label"]: x["value"] for x in v["details"]}
+    assert v["headline"] == "SPY put" and d["Contract"] == "SPY 590 put · Dec 22"
+    assert d["Profit / loss"] == "+$100.00" and d["Why it closed"] == "Reached the VWAP target"
+    assert d["Held for"] == "2 h 30 min" and d["Opened"].startswith("Tue Dec 22, 10:05 AM")
+    assert d["Setup"] == "Swept pVAH 590.5 and reclaimed it"
+    c = {x["label"]: x["value"] for x in ma.trade_view(TRADES[1])["details"]}
+    assert c["Structure"] == "Credit spread" and c["Entry"] == "$1.20 credit per spread"
+    assert "sold AAPL 240 put" in c["Trade"]
+    s = {x["label"]: x["value"] for x in ma.trade_view(TRADES[2])["details"]}
+    assert s["Credit received"] == "$0.40 per spread" and s["Profit / loss"] == "-$80.00"
+
+
+def test_icons_are_valid_pngs():
+    p = ma.icon(64)
+    assert p.startswith(b"\x89PNG\r\n\x1a\n") and b"IHDR" in p and b"IEND" in p
+    assert ma.manifest()["display"] == "standalone"
+
+
+class FakeData:
+    def payload(self):
+        return ma.build(TRADES, Settings(sleeve_start="2026-12-21"), date(2026, 12, 22))
+
+
+@pytest.fixture
+def server():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ma.make_handler(ma.Auth(SECRET), FakeData()))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+
+
+def get(url, cookie=None):
+    req = urllib.request.Request(url, headers={"Cookie": cookie} if cookie else {})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, r.read(), dict(r.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), dict(e.headers)
+
+
+def test_server_login_then_data(server):
+    code, body, _ = get(server + "/")
+    assert code == 200 and b"Google Authenticator" in body and b"Edge Lab" in body
+    assert get(server + "/api/data")[0] == 401
+    bad = urllib.request.Request(server + "/login", data=b"code=000000", method="POST")
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(bad)
+    assert e.value.code == 401
+    ok = urllib.request.Request(server + "/login", data=f"code={pyotp.TOTP(SECRET).now()}".encode(), method="POST")
+    with urllib.request.urlopen(ok) as r:
+        cookie = r.headers["Set-Cookie"].split(";")[0]
+        assert "HttpOnly" in r.headers["Set-Cookie"]
+    code, body, _ = get(server + "/api/data", cookie)
+    data = json.loads(body)
+    assert code == 200 and data["app"] == "Edge Lab" and len(data["strategies"]) == 6
+    code, body, _ = get(server + "/", cookie)
+    assert b'id="app"' in body
+    assert get(server + "/manifest.webmanifest")[0] == 200 and get(server + "/apple-touch-icon.png")[0] == 200
+    assert get(server + "/nope")[0] == 404

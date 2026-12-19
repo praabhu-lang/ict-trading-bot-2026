@@ -80,7 +80,12 @@ class Settings:
     starting_capital: float = 10_000.0   # options pool (first-candle sizes on this + realized option P&L)
     stock_capital: float = 10_000.0      # stock pool (VRZ paper stock trades: this + their realized P&L)
     account_start: float = 100_000.0     # Alpaca paper deposit (2026-09-22): the first page's "since start"
-    reserve_capital: float = 0.0         # never deployed (live: 80k): pools and real orders stay within account - reserve
+    reserve_capital: float = 0.0         # never deployed (live: 40k since Dec 2026): pools and real orders stay within account - reserve
+    # --- strategy sleeves (src/strategy/sleeves.py; Dec 19 2026, user's request) ---
+    # Every strategy on the Alpaca paper account trades its own sleeve: sleeve_capital + its own realized P&L since
+    # sleeve_start. First-candle, GEX SPY/QQQ, GEX single stocks, SPY call credit spread, VP sweep, Top-20.
+    sleeve_capital: float = 10_000.0
+    sleeve_start: str = "2026-12-21"
     options_allocation_pct: float = 0.20
     risk_per_trade_pct: float = 0.02
     stock_allocation_pct: float = 0.50
@@ -216,7 +221,11 @@ class Settings:
                                          # books (flat +$803, scale +$515) keep running
 
     # --- Top-20 confluence options book, PAPER ONLY (src/strategy/top20.py; Dec 18 2026, user's request) ---
-    top20_paper: bool = True
+    top20_paper: bool = True             # the engine step; with top20_broker the chosen book trades on Alpaca
+    top20_broker: bool = True            # Dec 19 2026, user: real orders on the PAPER account, no simulation
+    top20_book: str = "base"             # base (the five backtested votes) | news (+ the LLM news vote)
+    top20_risk_pct: float = 0.02         # max loss of one trade (debit, or width - credit), share of the sleeve
+    top20_max_open: int = 5
 
     # --- OPRA multi-leg package flow (src/data/opra_flow.py -> src/strategy/flow_filter.py; Dec 19 2026) ---
     # Read-only: classifies SPY/QQQ complex prints (verticals, condors, straddles...) into ledger table
@@ -229,6 +238,13 @@ class Settings:
     flow_every_minutes: int = 5          # fetch window size; trades are 16 min delayed on the free data plan
     flow_keep_days: int = 10             # ledger retention (the dashboard downloads the ledger)
 
+    # --- SPY/QQQ volume-profile sweep + VWAP + absorption: PAPER ONLY, 0DTE ATM call/put (src/strategy/vp_sweep.py) ---
+    vps_paper: bool = True               # on 2026-12-18 at the user's request (backtest: +5.8% / -1.6% per trade)
+    vps_qty: int = 1                     # contracts per signal (simulated book only)
+    vps_broker: bool = True              # Dec 19 2026, user: real orders on the PAPER account, no simulation
+    vps_risk_pct: float = 0.03           # premium of one trade, share of the sleeve (the option stop is -50%)
+    vps_fee: float = 0.65                # $ per contract per side
+
     # --- VRZ universe scan as PAPER trades while first_candle is the strategy (simulated stock trades) ---
     vrz_paper: bool = False              # off 2026-12-14: -$353 over 20 since Jun 4 (paper review)
 
@@ -239,7 +255,8 @@ class Settings:
     gex_flip_rules: str = "shadow"       # classic | shadow | strict - confirmed flip rejection / reclaim (gex_plan)
     gex_confirm_rules: str = "shadow"    # off | shadow | enforce - 2 closes past the flip + SPY/QQQ/SPX agree (gex_plan)
     gex_broker: bool = False             # send gex_plan.broker_filter ideas to the (paper) broker, booked in the ledger
-    gex_broker_qty: int = 1
+    gex_broker_qty: int = 1              # unused since the sleeves: contracts = gex_broker_risk_pct of the sleeve
+    gex_broker_risk_pct: float = 0.03    # premium (= max loss) of one GEX broker trade, share of its sleeve
     gex_broker_chase_pct: float = 0.10   # entry ladder unfilled: chase the live ask up to +10% over the quoted ask
     gex_broker_chase_rounds: int = 3     # (never past the premium cap / reserve room); 0 rounds = never above the ask
     # Single-stock "Rejected at gamma flip" puts to the (paper) broker (gex_plan.stock_broker_filter), 1 contract.
@@ -405,6 +422,13 @@ class Settings:
         "l45_fee": (0.0, 5.0),
         "qf_flat_qty": (1, 20),
         "qf_fee": (0.0, 5.0),
+        "vps_qty": (1, 20),
+        "vps_risk_pct": (0.005, 0.20),
+        "top20_risk_pct": (0.005, 0.20),
+        "top20_max_open": (1, 20),
+        "gex_broker_risk_pct": (0.005, 0.20),
+        "sleeve_capital": (1_000.0, 1_000_000.0),
+        "vps_fee": (0.0, 5.0),
     }
 
     @classmethod

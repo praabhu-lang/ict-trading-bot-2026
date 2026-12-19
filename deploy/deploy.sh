@@ -23,6 +23,11 @@ gcloud run deploy ai-trading-dashboard --project "$PROJECT" --region "$REGION" -
   --env-vars-file env.yaml --memory 2Gi --cpu 1 --timeout 3600 --max-instances 1 \
   --session-affinity --allow-unauthenticated
 
+# Phone app (iPhone + Android, src/mobile_app.py): read-only P&L per strategy and per trade, Authenticator login.
+gcloud run deploy ai-trading-app --project "$PROJECT" --region "$REGION" --image "$IMAGE" \
+  --command python --args=-m,src.mobile_app --env-vars-file env.yaml --memory 512Mi --cpu 1 \
+  --max-instances 1 --allow-unauthenticated
+
 # Pre-market plan (08:45 ET).
 gcloud run jobs deploy ai-trading-premarket --project "$PROJECT" --region "$REGION" --image "$IMAGE" \
   --command python --args=-m,src.app,premarket --env-vars-file env.yaml \

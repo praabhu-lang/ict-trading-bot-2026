@@ -92,7 +92,7 @@ def test_engine_smart_skips_day_before_fomc(ledger):  # noqa: F811
 
 
 def test_engine_smart_floor_blocks(ledger):  # noqa: F811
-    eng, _, notifier = engine_for(ledger, at(9, 40, 30), bear_day(), settings=SM(starting_capital=4_000))
+    eng, _, notifier = engine_for(ledger, at(9, 40, 30), bear_day(), settings=SM(sleeve_capital=4_000))   # own sleeve below the floor
     eng.run_cycle(scan=True)
     assert ledger.open_trades() == [] and any("floor" in m.lower() for m in notifier.sent)
 

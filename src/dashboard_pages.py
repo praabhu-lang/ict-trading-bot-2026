@@ -164,12 +164,13 @@ def pools_panel(led, settings, closed: pd.DataFrame, acct_eq: float | None, toda
 # ------------------------------------------------------------------------------------------- strategy table
 BROKER_BOOKS = [   # (label, notes prefix) - first match wins, so the more specific prefixes come first
     ("First-candle 0DTE", "first_candle"), ("GEX SPY/QQQ put slice", "gex_idea"), ("Trade debate", "debate|"),
+    ("SPY call credit spread", "cspread|"), ("VP sweep", "vp_sweep|"), ("Top-20 confluence", "top20|"),
     ("Stock debate", "vol_debate"), ("Old engine (Sep 22 - Oct 8)", "imported|old_engine"),
     ("Manual trades", "imported|manual"),
 ]
 PAPER_BOOKS = [    # (label, kv log, kv open)
     ("GEX ideas", "gex_ideas_log", "gex_ideas_open"), ("Trade debate", "debate_log", "debate_open"),
-    ("QQQ VWAP fade", "qqq_fade_paper_log", None), ("Last-45 XSP spread", "last45_paper_log", "last45_paper_open"),
+    ("QQQ VWAP fade", "qqq_fade_paper_log", None), ("SPY/QQQ VP sweep", "vps_paper_log", None), ("Last-45 XSP spread", "last45_paper_log", "last45_paper_open"),
     ("Biotech gap", "bio_paper_log", "bio_paper_open"), ("VRZ stocks", "vrz_paper_log", "vrz_paper_open"),
     ("FOMC reaction", "fomc_paper_log", None),
 ]
@@ -184,7 +185,10 @@ def _live_flag(label: str, settings) -> str:
     on = {"First-candle 0DTE": settings.auto_trade and settings.strategy == "first_candle",
           "GEX SPY/QQQ put slice": settings.auto_trade and settings.gex_broker,
           "Trade debate": settings.auto_trade and settings.debate_mode == "broker",
-          "Stock debate": settings.auto_trade and settings.vol_debate_mode == "broker"}
+          "Stock debate": settings.auto_trade and settings.vol_debate_mode == "broker",
+          "SPY call credit spread": settings.auto_trade and (settings.cs_broker or settings.cs_late),
+          "VP sweep": settings.auto_trade and settings.vps_paper and settings.vps_broker,
+          "Top-20 confluence": settings.auto_trade and settings.top20_paper and settings.top20_broker}
     if label in on:
         return "🟢 live" if on[label] else "⚪ off"
     return "📦 history"

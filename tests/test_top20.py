@@ -96,12 +96,12 @@ class News:
         return NewsResult(ok=True)
 
 
-def engine(ledger, market, news, monkeypatch):
+def engine(ledger, market, news, monkeypatch, settings=None, net_gex=-1e9):
     monkeypatch.setattr(t20, "TICKERS", ("SPY", "AAPL"))
     broker = FakeBroker()
     ledger.record_gex_levels([{"trade_date": TODAY.isoformat(), "ticker": "AAPL", "ts": at(9, 55).isoformat(),
-                               "gamma_flip": 100.0, "net_gex": -1e9}])
-    e = TradingEngine(Settings(universe=["SPY"]), ledger, broker, market, news, FakeNotifier(), FixedClock(at(10, 1)),
+                               "gamma_flip": 100.0, "net_gex": net_gex}])
+    e = TradingEngine(settings or Settings(universe=["SPY"], top20_broker=False), ledger, broker, market, news, FakeNotifier(), FixedClock(at(10, 1)),
                       ExecutionAgent(broker, wait_seconds=0, poll_seconds=0, sleep=lambda _: None))
     e.status = {"errors": []}
     return e, broker
@@ -158,3 +158,57 @@ def test_news_not_in_by_the_deadline_is_skipped(ledger, monkeypatch):
     day = ledger.get_kv(f"top20:{TODAY.isoformat()}")
     assert day["status"] == "DONE" and not news.calls
     assert all(r.get("result_news") == "news not checked in time" for r in day["rows"] if "votes" in r)
+
+
+# ------------------------------------------------- real orders on the Alpaca paper account (Dec 19 2026)
+def test_broker_long_option_on_the_paper_account_then_time_exit(ledger, monkeypatch):
+    market = Market()
+    e, broker = engine(ledger, market, News(None), monkeypatch, settings=Settings(universe=["SPY"]))
+    e.top20_paper(at(10, 1))
+    t = ledger.open_trades()[0]
+    assert t["underlying"] == "AAPL" and t["notes"].startswith("top20|book=base|kind=long|short=|")
+    ask = market.option_quotes[t["symbol"]][1]
+    assert t["qty"] == int(200 // (ask * 100)) and t["entry_price"] > 0        # 2% of the $10k sleeve
+    assert [o["side"] for o in broker.submitted] == ["buy"] and not ledger.get_kv("top20_open")
+    day = ledger.get_kv(f"top20:{TODAY.isoformat()}")
+    assert next(r for r in day["rows"] if r["ticker"] == "AAPL")["result_base"].startswith("opened long option")
+    e.top20_paper(at(10, 1, 30))
+    assert ledger.get_kv(f"top20:{TODAY.isoformat()}")["status"] == "DONE"    # base book: no news calls
+    e.top20_paper(at(10, 5))
+    assert len(ledger.trades()) == 1                                          # once a day
+    e.manage_exits(at(15, 46))
+    c = ledger.trades()[0]
+    assert c["status"] == "CLOSED" and c["exit_reason"] == "TIME_EXIT" and broker.submitted[-1]["side"] == "sell"
+    assert t["symbol"] not in broker.pos
+
+
+def test_broker_credit_spread_legs_long_first_and_buys_back_short_first(ledger, monkeypatch):
+    market = Market(drop_after=at(11, 0))
+    e, broker = engine(ledger, market, News(None), monkeypatch, settings=Settings(universe=["SPY"]), net_gex=1e9)
+    for sym, (b, a) in list(market.option_quotes.items()):
+        broker.quotes[sym] = (b, a)
+    e.top20_paper(at(10, 1))
+    t = ledger.open_trades()[0]
+    f = dict(p.split("=", 1) for p in t["notes"].split("|")[1:])
+    assert f["kind"] == "credit" and f["short"] and t["entry_price"] < 0       # a credit is a negative debit
+    sides = [(o["symbol"], o["side"]) for o in broker.submitted]
+    assert sides[0] == (t["symbol"], "buy") and sides[-1] == (f["short"], "sell")
+    assert broker.pos[f["short"]].qty == -t["qty"] and broker.pos[t["symbol"]].qty == t["qty"]
+    e.reconcile()
+    assert not e.status.get("unmanaged_positions")                            # both legs are the bot's
+    n = len(broker.submitted)
+    e.manage_exits(at(11, 6))                                                 # AAPL fell through the range
+    c = ledger.trades()[0]
+    assert c["status"] == "CLOSED" and c["exit_reason"] == "STOP_LOSS"
+    closing = [(o["symbol"], o["side"]) for o in broker.submitted[n:]]
+    assert closing[0] == (f["short"], "buy") and closing[-1] == (t["symbol"], "sell")
+    assert f["short"] not in broker.pos and t["symbol"] not in broker.pos
+
+
+def test_broker_needs_auto_trade_and_respects_max_open(ledger, monkeypatch):
+    e, broker = engine(ledger, Market(), News(None), monkeypatch,
+                       settings=Settings(universe=["SPY"], auto_trade=False))
+    e.top20_paper(at(10, 1))
+    assert not broker.submitted and not ledger.open_trades()
+    day = ledger.get_kv(f"top20:{TODAY.isoformat()}")
+    assert "auto trade off" in next(r for r in day["rows"] if r["ticker"] == "AAPL")["result_base"]

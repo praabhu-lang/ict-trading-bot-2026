@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f4f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1110" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="{{APP_NAME}}">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<title>{{APP_NAME}}</title>
+<style>
+  :root {
+    --bg:#f4f5f2; --card:#ffffff; --ink:#15181a; --muted:#6b716d; --faint:#9aa09c; --line:#e7e9e4;
+    --accent:#0f6b4f; --up:#0d8a5b; --down:#c8423f; --upbg:#e3f4ec; --downbg:#fbe9e8; --openbg:#e8eefc; --open:#3156c4;
+    --shadow:0 1px 2px rgba(20,30,25,.04), 0 6px 20px rgba(20,30,25,.05);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0e1110; --card:#171b1a; --ink:#eef1ef; --muted:#97a09b; --faint:#68716c; --line:#232927;
+      --accent:#3fbf8f; --up:#3fcf95; --down:#f0706b; --upbg:#14302a; --downbg:#3a1d1c; --openbg:#1c2641; --open:#8aa6ff;
+      --shadow:none; }
+  }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; background:var(--bg); color:var(--ink);
+    font:16px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, Roboto, "Segoe UI", sans-serif;
+    -webkit-font-smoothing:antialiased; }
+  body { padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  .wrap { max-width:560px; margin:0 auto; padding:12px 16px 40px; }
+  .num { font-variant-numeric:tabular-nums; letter-spacing:-.01em; }
+  .up { color:var(--up); } .down { color:var(--down); } .flat { color:var(--muted); }
+
+  header { display:flex; align-items:center; gap:10px; padding:8px 2px 14px; }
+  header h1 { font-size:22px; letter-spacing:-.02em; margin:0; flex:1; display:flex; align-items:center; gap:10px; }
+  header h1 img { width:28px; height:28px; border-radius:8px; }
+  .iconbtn { width:38px; height:38px; border-radius:12px; border:0; background:var(--card); color:var(--ink);
+    display:grid; place-items:center; box-shadow:var(--shadow); font-size:18px; }
+  .iconbtn svg { width:20px; height:20px; }
+  .spin svg { animation:spin .8s linear infinite; } @keyframes spin { to { transform:rotate(360deg); } }
+
+  .hero { background:var(--card); border-radius:22px; padding:22px 20px 18px; box-shadow:var(--shadow); }
+  .hero .label { color:var(--muted); font-size:14px; }
+  .hero .big { font-size:44px; font-weight:700; letter-spacing:-.03em; line-height:1.1; margin:4px 0 6px; }
+  .hero .sub { display:flex; gap:8px; flex-wrap:wrap; }
+  .pill { font-size:13px; font-weight:600; padding:4px 10px; border-radius:999px; background:var(--bg); color:var(--muted); }
+  .pill.up { background:var(--upbg); color:var(--up); } .pill.down { background:var(--downbg); color:var(--down); }
+  .pill.open { background:var(--openbg); color:var(--open); }
+
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); font-weight:600;
+    margin:26px 4px 10px; }
+  .list { background:var(--card); border-radius:18px; box-shadow:var(--shadow); overflow:hidden; }
+  .row { display:flex; align-items:center; gap:12px; padding:14px 16px; width:100%; border:0; background:none;
+    color:inherit; font:inherit; text-align:left; cursor:pointer; }
+  .row + .row { border-top:1px solid var(--line); }
+  .row:active { background:color-mix(in srgb, var(--ink) 5%, transparent); }
+  .badge { width:38px; height:38px; border-radius:12px; flex:none; display:grid; place-items:center;
+    font-weight:700; font-size:13px; color:#fff; }
+  .main { flex:1; min-width:0; }
+  .title { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .meta { color:var(--muted); font-size:13px; margin-top:1px; }
+  .right { text-align:right; flex:none; }
+  .amt { font-weight:650; font-size:17px; }
+  .pct { font-size:12.5px; margin-top:1px; }
+  .chev { color:var(--faint); flex:none; margin-left:-4px; }
+  .empty { color:var(--muted); text-align:center; padding:28px 16px; font-size:15px; }
+  .foot { color:var(--faint); text-align:center; font-size:12.5px; margin-top:22px; }
+  .foot a { color:inherit; }
+
+  .back { display:flex; align-items:center; gap:4px; border:0; background:none; color:var(--accent); font:inherit;
+    font-size:17px; padding:8px 0 14px; cursor:pointer; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:14px; }
+  .stat { background:var(--card); border-radius:16px; padding:12px 14px; box-shadow:var(--shadow); }
+  .stat .k { color:var(--muted); font-size:12.5px; } .stat .v { font-weight:650; font-size:18px; margin-top:2px; }
+
+  .scrim { position:fixed; inset:0; background:rgba(0,0,0,.35); opacity:0; pointer-events:none; transition:opacity .2s; }
+  .scrim.on { opacity:1; pointer-events:auto; }
+  .sheet { position:fixed; left:0; right:0; bottom:0; max-width:560px; margin:0 auto; background:var(--card);
+    border-radius:22px 22px 0 0; padding:10px 20px calc(24px + env(safe-area-inset-bottom)); max-height:88vh;
+    overflow:auto; transform:translateY(calc(100% + 60px)); visibility:hidden;
+    transition:transform .28s cubic-bezier(.2,.8,.2,1), visibility 0s linear .28s; }
+  .sheet.on { transform:none; visibility:visible; transition:transform .28s cubic-bezier(.2,.8,.2,1); }
+  .grab { width:40px; height:5px; border-radius:3px; background:var(--line); margin:0 auto 14px; }
+  .sheet h3 { margin:0; font-size:20px; letter-spacing:-.01em; }
+  .sheet .big { font-size:36px; font-weight:700; letter-spacing:-.03em; margin:6px 0 4px; }
+  .dl { margin-top:14px; border-top:1px solid var(--line); }
+  .dl div { display:flex; justify-content:space-between; gap:16px; padding:12px 0; border-bottom:1px solid var(--line); }
+  .dl dt { color:var(--muted); flex:none; } .dl dd { margin:0; text-align:right; font-weight:500; }
+  .close { margin-top:18px; width:100%; padding:14px; border:0; border-radius:14px; background:var(--bg); color:var(--ink);
+    font:inherit; font-weight:600; }
+  .err { background:var(--downbg); color:var(--down); padding:12px 14px; border-radius:14px; margin-bottom:12px; font-size:14px; }
+</style>
+</head>
+<body>
+<div class="wrap" id="app"></div>
+<div class="scrim" id="scrim"></div>
+<div class="sheet" id="sheet" role="dialog" aria-modal="true"></div>
+<script>
+const COLORS = {fc:'#0f6b4f', gex_index:'#3156c4', gex_stock:'#7a4cc2', cs:'#c2782a', vps:'#1b8aa0', top20:'#b8456e'};
+const SHORT = {fc:'FC', gex_index:'GX', gex_stock:'GS', cs:'CS', vps:'VP', top20:'20'};
+let D = null, view = {name:'home'}, loading = false, error = '';
+
+const $ = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') e.className = v; else if (k === 'style') e.style.cssText = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k != null) e.append(k.nodeType ? k : document.createTextNode(k));
+  return e;
+};
+const tone = v => v > 0.004 ? 'up' : v < -0.004 ? 'down' : 'flat';
+const money = (v, sign = true) => {
+  if (v == null) return '—';
+  const s = '$' + Math.round(Math.abs(v)).toLocaleString('en-US');
+  return (v < 0 ? '−' : sign && v > 0 ? '+' : '') + s;
+};
+const pct = v => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(1) + '%';
+const dayName = iso => { if (!iso) return ''; const d = new Date(iso + 'T12:00:00');
+  return d.toLocaleDateString('en-US', {weekday: 'short', month: 'short', day: 'numeric'}); };
+const chev = () => $('span', {class: 'chev'}, '›');
+const icon = path => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor');
+  s.setAttribute('stroke-width', '2'); s.setAttribute('stroke-linecap', 'round');
+  s.innerHTML = path; return s; };
+const REFRESH = '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>';
+
+function badge(key) { return $('div', {class: 'badge', style: `background:${COLORS[key] || '#888'}`}, SHORT[key] || '·'); }
+
+function strategyRow(s) {
+  const meta = s.trades || s.open
+    ? [s.trades ? `${s.trades} trade${s.trades === 1 ? '' : 's'}` : null,
+       s.trades ? `${Math.round(100 * s.wins / s.trades)}% wins` : null, s.open ? `${s.open} open` : null]
+        .filter(Boolean).join(' · ')
+    : 'No trades yet';
+  return $('button', {class: 'row', onclick: () => go({name: 'strategy', key: s.key})},
+    badge(s.key),
+    $('div', {class: 'main'}, $('div', {class: 'title'}, s.label), $('div', {class: 'meta'}, meta)),
+    $('div', {class: 'right'}, $('div', {class: `amt num ${tone(s.pnl)}`}, money(s.pnl)),
+      $('div', {class: `pct num ${tone(s.pnl)}`}, pct(s.return_pct))),
+    chev());
+}
+
+function tradeRow(t) {
+  const right = t.status === 'OPEN'
+    ? $('span', {class: 'pill open'}, 'Open')
+    : $('div', {class: `amt num ${tone(t.pnl)}`}, money(t.pnl));
+  return $('button', {class: 'row', onclick: () => openTrade(t)},
+    badge(t.sleeve),
+    $('div', {class: 'main'}, $('div', {class: 'title'}, t.headline),
+      $('div', {class: 'meta'}, [dayName(t.date), t.time].filter(Boolean).join(' · '))),
+    $('div', {class: 'right'}, right), chev());
+}
+
+function list(rows, emptyText) {
+  return $('div', {class: 'list'}, rows.length ? rows : $('div', {class: 'empty'}, emptyText));
+}
+
+function header(title, withLogo) {
+  const btn = $('button', {class: 'iconbtn' + (loading ? ' spin' : ''), 'aria-label': 'Refresh', onclick: load},
+                icon(REFRESH));
+  return $('header', {}, $('h1', {}, withLogo ? $('img', {src: '/icon-192.png', alt: ''}) : null, title), btn);
+}
+
+function home() {
+  const t = D.total;
+  return [
+    header(D.app, true),
+    error ? $('div', {class: 'err'}, error) : null,
+    $('section', {class: 'hero'},
+      $('div', {class: 'label'}, `Total since ${D.start} · ${D.strategies.length} × ${money(D.capital, false)}`),
+      $('div', {class: `big num ${tone(t.pnl)}`}, money(t.pnl)),
+      $('div', {class: 'sub'},
+        $('span', {class: `pill num ${tone(t.pnl)}`}, pct(t.return_pct)),
+        $('span', {class: `pill num ${tone(t.today)}`}, 'Today ' + money(t.today)),
+        t.open ? $('span', {class: 'pill open'}, `${t.open} open`) : null)),
+    $('h2', {}, 'Strategies'),
+    list(D.strategies.map(strategyRow), ''),
+    $('h2', {}, 'Trades'),
+    list(D.trades.slice(0, 30).map(tradeRow), `No trades since ${D.start} yet.`),
+    $('div', {class: 'foot'}, `Updated ${D.as_of} · `, $('a', {href: '/logout'}, 'Log out')),
+  ];
+}
+
+function strategy(key) {
+  const s = D.strategies.find(x => x.key === key);
+  if (!s) return home();
+  const trades = D.trades.filter(x => x.sleeve === key);
+  const stat = (k, v, cls = '') => $('div', {class: 'stat'}, $('div', {class: 'k'}, k), $('div', {class: `v num ${cls}`}, v));
+  return [
+    $('button', {class: 'back', onclick: () => history.back()}, '‹ ', D.app),
+    $('section', {class: 'hero'},
+      $('div', {class: 'label'}, s.label),
+      $('div', {class: `big num ${tone(s.pnl)}`}, money(s.pnl)),
+      $('div', {class: 'sub'}, $('span', {class: `pill num ${tone(s.pnl)}`}, pct(s.return_pct) + ' on ' + money(D.capital, false)),
+        s.open ? $('span', {class: 'pill open'}, `${s.open} open`) : null)),
+    $('div', {class: 'stats'},
+      stat('Balance', money(s.equity, false)),
+      stat('Win rate', s.trades ? Math.round(100 * s.wins / s.trades) + '%' : '—'),
+      stat('Trades', String(s.trades)),
+      stat('Worst drop', s.drawdown_pct ? pct(s.drawdown_pct) : '—', s.drawdown_pct ? 'down' : '')),
+    $('h2', {}, 'Trades'),
+    list(trades.map(tradeRow), 'No trades yet.'),
+  ];
+}
+
+function render() {
+  const app = document.getElementById('app');
+  if (!D) { app.replaceChildren(header('{{APP_NAME}}', true),
+              error ? $('div', {class: 'err'}, error) : $('div', {class: 'empty'}, 'Loading…')); return; }
+  app.replaceChildren(...(view.name === 'strategy' ? strategy(view.key) : home()).filter(Boolean));
+}
+
+const sheet = document.getElementById('sheet'), scrim = document.getElementById('scrim');
+function openTrade(t, push = true) {
+  const amt = t.status === 'OPEN' ? $('div', {class: 'big'}, $('span', {class: 'pill open'}, 'Open'))
+                                  : $('div', {class: `big num ${tone(t.pnl)}`}, money(t.pnl));
+  sheet.replaceChildren(
+    $('div', {class: 'grab'}),
+    $('h3', {}, t.headline),
+    $('div', {class: 'meta'}, [dayName(t.date), t.time].filter(Boolean).join(' · ')),
+    amt,
+    $('dl', {class: 'dl'}, t.details.map(d => $('div', {}, $('dt', {}, d.label), $('dd', {class: 'num'}, d.value)))),
+    $('button', {class: 'close', onclick: () => history.back()}, 'Close'));
+  sheet.scrollTop = 0; sheet.classList.add('on'); scrim.classList.add('on');
+  if (push) history.pushState({...view, trade: t.id}, '');
+}
+function closeSheet() { sheet.classList.remove('on'); scrim.classList.remove('on'); }
+scrim.addEventListener('click', () => history.back());
+let y0 = null;
+sheet.addEventListener('touchstart', e => { y0 = sheet.scrollTop <= 0 ? e.touches[0].clientY : null; }, {passive: true});
+sheet.addEventListener('touchend', e => { if (y0 != null && e.changedTouches[0].clientY - y0 > 80) history.back(); y0 = null; });
+
+function go(v) { view = v; history.pushState(v, ''); render(); window.scrollTo(0, 0); }
+window.addEventListener('popstate', e => {
+  const st = e.state || {name: 'home'};
+  closeSheet();
+  if (st.trade && D) { const t = D.trades.find(x => x.id === st.trade); if (t) openTrade(t, false); }
+  if (st.name !== view.name || st.key !== view.key) { view = {name: st.name, key: st.key}; render(); }
+});
+
+async function load() {
+  if (loading) return; loading = true; render();
+  try {
+    const r = await fetch('/api/data', {cache: 'no-store'});
+    if (r.status === 401) { location.replace('/'); return; }
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    D = j; error = '';
+  } catch (e) { error = 'Could not refresh. Showing the last numbers.'; }
+  loading = false; render();
+}
+history.replaceState({name: 'home'}, '');
+load();
+setInterval(() => { if (document.visibilityState === 'visible') load(); }, 60000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') load(); });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
+</script>
+</body>
+</html>

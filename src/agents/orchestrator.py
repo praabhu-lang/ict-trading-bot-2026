@@ -35,7 +35,9 @@ from ..strategy.gex_plan import BROKER_TAG as GEX_TAG, NOT_STOCKS
 from ..strategy import fomc_react as fr
 from ..strategy import last45 as l45
 from ..strategy import qqq_fade as qf
+from ..strategy import sleeves as sl
 from ..strategy import top20 as t20
+from ..strategy import vp_sweep as vps
 from ..strategy.indicators import day_slice
 from .execution_agent import ExecutionAgent, choose_option
 from .market_analyst import MarketAnalystAgent
@@ -48,7 +50,7 @@ LIVE_BROKER = "alpaca_live"             # the real-money account of the single-s
 from .risk_agent import Gate, account_gate, flatten_time, open_risk, reserve_room, session_gate, size_option, size_stock
 
 log = logging.getLogger(__name__)
-URGENT_EXITS = {"STOP_LOSS", "SIGNAL_INVALIDATED", "MANUAL_FLATTEN"}   # EOD has 15 min: it works the mid first
+URGENT_EXITS = {"STOP_LOSS", "SIGNAL_INVALIDATED", "MANUAL_FLATTEN", "OPTION_STOP"}   # EOD has 15 min: it works the mid first
 SCAN_DELAY_SECONDS = 20
 SHOCK_TTL = timedelta(minutes=30)       # market-wide news check, shared across engine runs (Tavily credits)  # let the data vendor finalize the bar that just closed
 VOL_FIRST, VOL_LAST = dtime(10, 0), dtime(14, 30)   # stock debate slice: new entries (ET)
@@ -119,7 +121,7 @@ class TradingEngine:
             if key in previous:  # entry gates are evaluated per 5-min scan; keep showing the latest
                 self.status[key] = previous[key]
         for step in (self.reconcile, lambda: self.manage_exits(now), lambda: self.fomc_paper(now),
-                     lambda: self.last45_paper(now), lambda: self.qqq_fade_paper(now),
+                     lambda: self.last45_paper(now), lambda: self.qqq_fade_paper(now), lambda: self.vp_sweep_paper(now),
                      lambda: self.vrz_paper_manage(now), lambda: self.gex_ideas(now, scan), lambda: self.cs_late(now),
                      lambda: self.top20_paper(now), lambda: self.flow_watch(now),
                      lambda: self.vol_debate_trade(now, scan)):
@@ -161,6 +163,10 @@ class TradingEngine:
             return None
         return self.broker
 
+    def _sleeve(self, key: str) -> float:
+        """A strategy's own sleeve: sleeve_capital + its realized P&L since sleeve_start (src/strategy/sleeves.py)."""
+        return sl.equity(self.ledger.trades(limit=20_000), key, self.s.sleeve_capital, self.s.sleeve_start)
+
     def _exec_for(self, broker: Broker) -> ExecutionAgent:
         return self.live_execution if broker is self.live_broker and broker is not self.broker else self.execution
 
@@ -191,6 +197,10 @@ class TradingEngine:
             if cs.is_cs(t):
                 managed.add(cs.parse(t["notes"]).get("long", ""))
                 self._cs_reconcile(t, broker, positions)
+                continue
+            if sl.sleeve_of(t) == sl.TOP20:
+                managed.add(_note_fields(t.get("notes")).get("short", ""))
+                self._t20_reconcile(t, broker, positions)
                 continue
             if t["symbol"] in positions:
                 continue
@@ -317,6 +327,9 @@ class TradingEngine:
             if cs.is_cs(t):
                 self._cs_manage(t, now, flatten_at, br, ex, force_reason)
                 continue
+            if sl.sleeve_of(t) == sl.TOP20:
+                self._t20_broker_manage(t, now, br, ex, force_reason)
+                continue
             today_bars = None
             try:
                 today_bars = day_slice(self.market.bars(t["underlying"], now), now.date())
@@ -326,7 +339,7 @@ class TradingEngine:
             underlying_px = float(today_bars["close"].iloc[-1]) if today_bars is not None and len(today_bars) else None
 
             if t["asset_class"] == "option":
-                if (t.get("notes") or "").startswith((fc.STRATEGY_TAG, GEX_TAG, DEBATE_TAG)):
+                if (t.get("notes") or "").startswith((fc.STRATEGY_TAG, GEX_TAG, DEBATE_TAG, sl.VPS_TAG + "|")):
                     bid, ask = self._option_bid_ask(t["symbol"])
                 else:
                     try:
@@ -342,6 +355,10 @@ class TradingEngine:
                     reason = force_reason or self._first_candle_exit(t, today_bars, now, flatten_at)
                     if not reason:
                         continue                     # no stop loss in this strategy: no broker stop to sync
+                elif sl.sleeve_of(t) == sl.VPS:
+                    reason = force_reason or self._vps_broker_exit(t, now, today_bars, bid, flatten_at)
+                    if not reason:
+                        continue                     # underlying stop / VWAP / option stop / time, every cycle
                 elif (t.get("notes") or "").startswith((GEX_TAG, DEBATE_TAG)):
                     reason = force_reason or self._gex_broker_exit(t, now, flatten_at, underlying_px)
                     exit_by = _vol_exit_by(t) if (t.get("notes") or "").startswith(DEBATE_TAG) else None
@@ -481,9 +498,8 @@ class TradingEngine:
     def _main_counts(self, d) -> tuple[int, int, float]:
         """(trades today, open intraday positions, realized P&L today) without the stock debate slice and the GEX
         single-stock slice, which have their own limits (vol_max_open / vol_max_per_day, gex_broker_stock_*)."""
-        today = [t for t in self.ledger.trades_on(d) if not _is_vol(t) and not _is_gex_stock(t) and not cs.is_cs(t)]
-        open_n = len([t for t in intraday(self.ledger.open_trades())
-                      if not _is_vol(t) and not _is_gex_stock(t) and not cs.is_cs(t)])
+        today = [t for t in self.ledger.trades_on(d) if not _own_limits(t)]
+        open_n = len([t for t in intraday(self.ledger.open_trades()) if not _own_limits(t)])
         pnl = sum(float(t.get("realized_pnl") or 0) for t in today if t["status"] == "CLOSED")
         return len(today), open_n, pnl
 
@@ -726,7 +742,8 @@ class TradingEngine:
             self.status["gates"] = [f"First-candle: done for today ({self.ledger.get_kv(done_key)})"]
             return 0
         acct = self.broker.account()
-        equity = s.trading_equity(acct.equity, self.ledger.total_realized_pnl("option"))   # options pool
+        # own sleeve (src/strategy/sleeves.py): $10k + first-candle's own P&L, within the account's reserve room
+        equity = min(max(0.0, acct.equity - s.reserve_capital), self._sleeve(sl.FC))
         peak = max(float(self.ledger.get_kv("fc_peak_equity", 0) or 0), equity)
         self.ledger.set_kv("fc_peak_equity", peak)
         phase2 = bool(self.ledger.get_kv("fc_phase2_reached")) or equity >= s.fc_phase2_equity
@@ -1325,6 +1342,224 @@ class TradingEngine:
         )
         return None
 
+    # ------------------------------------------------ SPY/QQQ volume-profile sweep (paper only)
+    def vp_sweep_paper(self, now: datetime) -> None:
+        """SPY/QQQ sweep of a prior-day volume-profile level + VWAP 1R away + absorption (src/strategy/vp_sweep.py),
+        one simulated 0DTE ATM call/put per signal, at most one open per ticker. Never places broker orders.
+        State: ledger kv vps_paper_open ({ticker: position}), vps_paper:<date> (every signal and what happened),
+        vps_paper_log (closed positions, with the underlying's R next to the option P&L)."""
+        s, d = self.s, now.date()
+        book = self.ledger.get_kv("vps_paper_open") or {}
+        if any(book.values()):
+            for tk, pos in book.items():
+                if pos:
+                    book[tk] = self._vps_manage(pos, now)
+            self.ledger.set_kv("vps_paper_open", book)
+        if not s.vps_paper or not is_trading_day(d) or now < market_open_dt(d) + timedelta(minutes=20):
+            return
+        key = f"vps_paper:{d.isoformat()}"
+        rec = self.ledger.get_kv(key) or {"date": d.isoformat(), "signals": [], "last_bar": {}}
+        if now.time() < vps.TIME_EXIT and now.timestamp() % (BAR_MINUTES * 60) >= SCAN_DELAY_SECONDS:
+            for tk in vps.TICKERS:
+                self._vps_scan(tk, rec, book, now)
+            self.ledger.set_kv(key, rec)
+            self.ledger.set_kv("vps_paper_open", book)
+        self.status["vps_paper"] = {"open": {k: v["symbol"] for k, v in book.items() if v},
+                                    "signals": len(rec["signals"])}
+
+    def _vps_scan(self, tk: str, rec: dict, book: dict, now: datetime) -> None:
+        d = now.date()
+        try:
+            bars = self.market.bars(tk, now)
+        except Exception as exc:  # noqa: BLE001 - no bars: a paper step just waits
+            log.warning("VP sweep paper: %s bars unavailable (%s)", tk, exc)
+            return
+        last = rec["last_bar"].get(tk) or ""
+        new = [dict(x, ticker=tk) for x in vps.signals(bars, d) if x["bar"] > last]
+        if not new:
+            return
+        rec["last_bar"][tk] = new[-1]["bar"]
+        rec["signals"] += new
+        for x in new[:-1]:
+            x.update(status="SKIPPED", reason="missed (engine not running)")
+        sig = new[-1]
+        if now > vps.bar_close(sig["bar"]) + timedelta(minutes=vps.ENTRY_GRACE_MIN):
+            sig.update(status="SKIPPED", reason="missed (engine not running)")
+        elif book.get(tk):
+            sig.update(status="SKIPPED", reason=f"already holding {book[tk]['symbol']}")
+        elif any(sl.sleeve_of(t) == sl.VPS and t["underlying"] == tk for t in self.ledger.open_trades()):
+            sig.update(status="SKIPPED", reason=f"already holding a {tk} VP sweep option")
+        else:
+            self._vps_enter(tk, sig, book, now)
+
+    def _vps_enter(self, tk: str, sig: dict, book: dict, now: datetime) -> None:
+        s, d = self.s, now.date()
+        try:
+            chain = self.market.chain(tk, d, max_dte=3)
+        except MarketDataUnavailable as exc:
+            sig.update(status="SKIPPED", reason=f"chain unavailable ({exc})"[:120])
+            return
+        cp = "C" if sig["side"] == "long" else "P"
+        expiry = vps.nearest_expiry([o.expiry for o in chain.options], d)
+        k = vps.option_strike([o.strike for o in chain.options if o.expiry == expiry and o.put_call == cp],
+                              sig["entry"], sig["side"])
+        opt = next((o for o in chain.options if o.expiry == expiry and o.put_call == cp and o.strike == k), None)
+        if opt is None:
+            sig.update(status="SKIPPED", reason=f"no {expiry} {cp} near {sig['entry']}")
+            return
+        if s.vps_broker:
+            self._vps_broker_enter(tk, sig, opt.symbol, now)
+            return
+        bid, ask = self._option_bid_ask(opt.symbol)
+        fill = (self.execution.paper_buy_option(opt.symbol, bid, ask, self._option_bid_ask,
+                                                s.fc_entry_chase_pct, s.fc_entry_chase_rounds)
+                if ask > 0 else {"price": 0.0, "how": "no ask", "seconds": 0.0})
+        if fill["price"] <= 0:
+            sig.update(status="SKIPPED", reason=f"no fill ({fill['how']})")
+            return
+        px = fill["price"]
+        pos = {k2: sig[k2] for k2 in ("side", "level", "level_px", "entry", "stop", "risk", "vwap", "wick")}
+        pos.update(ticker=tk, symbol=opt.symbol, expiry=expiry.isoformat(), strike=k, qty=s.vps_qty, fill=px,
+                   date=d.isoformat(), signal_bar=sig["bar"], entry_ts=now.isoformat(timespec="seconds"),
+                   bid_at_entry=bid, ask_at_entry=ask, fill_how=fill["how"], spot_at_entry=chain.spot,
+                   seen_after_close_s=int(now.timestamp() - vps.bar_close(sig["bar"]).timestamp()))
+        book[tk] = pos
+        sig.update(status="ENTERED", option=opt.symbol, fill=px)
+        why = (f"{sig['side']} sweep of {sig['level']} {sig['level_px']} (wick {sig['wick']}), entry {sig['entry']}, "
+               f"stop {sig['stop']}, VWAP target {sig['vwap']}, flow {sig['flow']:+,}")
+        self.ledger.log("INFO", f"VP sweep paper: bought {s.vps_qty} {opt.symbol} @ {px:.2f} ({fill['how']}; "
+                                f"bid/ask {bid:.2f}/{ask:.2f}; {why})")
+        self.notifier.send(
+            f"📝 PAPER VP sweep {tk} {sig['side']}: {opt.symbol} @ {px:.2f}",
+            table([{"Signal": why, "Bid / ask": f"{bid:.2f} / {ask:.2f}", "Simulated fill": f"{px:.2f} ({fill['how']})",
+                    "Exit": f"{tk} at VWAP or {sig['stop']}, option -{vps.OPTION_STOP:.0%}, or 15:55"}])
+            + "<p>Simulated only - no order was sent to the broker.</p>",
+            dedupe_key=f"vps_paper_open:{tk}:{sig['bar']}",
+        )
+
+    def _vps_broker_enter(self, tk: str, sig: dict, symbol: str, now: datetime) -> None:
+        """Buy the signal's option on the Alpaca PAPER account and book it (notes vp_sweep|...): own sleeve,
+        premium = vps_risk_pct of it, reserve kept, news check last. Exits: manage_exits -> _vps_broker_exit."""
+        s, d = self.s, now.date()
+        if not (s.auto_trade and self.broker is not None and self.broker.is_paper):
+            sig.update(status="SKIPPED", reason="auto trade off or not the paper broker")
+            return
+        if self.calendar.active_blackout(now):
+            sig.update(status="SKIPPED", reason="event blackout")
+            return
+        bid, ask = self._option_bid_ask(symbol)
+        if not (bid > 0 and ask >= bid):
+            sig.update(status="SKIPPED", reason=f"no quote {bid}/{ask}")
+            return
+        sleeve = self._sleeve(sl.VPS)
+        budget = sleeve * s.vps_risk_pct
+        qty = sl.contracts(budget, ask * 100)
+        if qty < 1:
+            sig.update(status="SKIPPED", reason=f"1 contract {ask * 100:,.0f} > budget {budget:,.0f}")
+            return
+        try:
+            room = reserve_room(s, self.broker.account().equity, self.broker.positions())
+        except Exception as exc:  # noqa: BLE001 - cannot verify the reserve: do not trade
+            self._error("VP sweep reserve check failed", exc)
+            sig.update(status="SKIPPED", reason="reserve check failed")
+            return
+        if ask * 100 * qty > room:
+            sig.update(status="SKIPPED", reason=f"reserve room {room:,.0f}")
+            return
+        news = self._news_block()
+        if news:
+            sig.update(status="SKIPPED", reason=f"news: {news}"[:120])
+            return
+        chase = max(0.0, min(s.fc_entry_chase_pct, min(room, budget) / (ask * 100 * qty) - 1))
+        fill = self.execution.buy_option(symbol, qty, bid, ask, requote=self._option_bid_ask, max_chase_pct=chase,
+                                         chase_rounds=s.fc_entry_chase_rounds)
+        if not fill.filled:
+            sig.update(status="SKIPPED", reason="no fill")
+            self._error(f"VP sweep entry {symbol} did not fill", RuntimeError("no fill"))
+            return
+        self.ledger.open_trade(
+            trade_date=d.isoformat(), broker=self.broker.name, underlying=tk, symbol=symbol, asset_class="option",
+            direction="bull" if sig["side"] == "long" else "bear", qty=fill.qty, entry_price=fill.avg_price,
+            underlying_stop=sig["stop"], underlying_target=sig["vwap"], signal_score=0,
+            entry_order_id=fill.order_ids[-1],
+            notes=(f"{sl.VPS_TAG}|side={sig['side']}|entry={sig['entry']}|stop={sig['stop']}|risk={sig['risk']}"
+                   f"|signal_bar={sig['bar']}|level={sig['level']} {sig['level_px']}"),
+        )
+        sig.update(status="ENTERED", option=symbol, fill=fill.avg_price, qty=fill.qty)
+        self.notifier.send(
+            f"🚀 OPENED {symbol} x{fill.qty:g} @ {fill.avg_price:.2f} (VP sweep {tk} {sig['side']}, paper account)",
+            table([{"Signal": f"{sig['side']} sweep of {sig['level']} {sig['level_px']}", "Contract": symbol,
+                    "Qty": fill.qty, "Fill": fill.avg_price, f"{tk} stop": sig["stop"], "VWAP target": sig["vwap"],
+                    "Sleeve": round(sleeve), "Broker": f"{self.broker.name} (paper)"}])
+            + f"<p>Exits: {tk} at VWAP or the stop, the option at -{vps.OPTION_STOP:.0%}, or 15:55.</p>",
+        )
+
+    def _vps_broker_exit(self, t: dict, now: datetime, today_bars, bid: float, flatten_at: datetime) -> str | None:
+        f = _note_fields(t.get("notes"))
+        if (now.date().isoformat() > t["trade_date"] or now.astimezone(ET).time() >= vps.TIME_EXIT
+                or now >= flatten_at):
+            return "TIME_EXIT"
+        if today_bars is not None and len(today_bars) and f.get("signal_bar"):
+            hit = vps.underlying_exit({"side": f.get("side"), "stop": float(f["stop"]),
+                                       "signal_bar": f["signal_bar"]}, today_bars)
+            if hit:
+                return "STOP_LOSS" if hit[0] == "STOP" else "TARGET_VWAP"
+        if bid > 0 and bid <= float(t["entry_price"]) * (1 - vps.OPTION_STOP):
+            return "OPTION_STOP"
+        return None
+
+    def _vps_manage(self, pos: dict, now: datetime) -> dict | None:
+        """Exit on the underlying (stop / VWAP touch on closed bars), the option stop, or the time; returns the
+        position, or None once it is closed and logged. A position left from an earlier day closes at once."""
+        s = self.s
+        bid, ask = self._option_bid_ask(pos["symbol"])
+        if bid <= 0:
+            pos["note"] = "no bid - exit check waiting"
+            return pos
+        pos.update(last_bid=bid, note="")
+        why, under_px = None, None
+        if now.date().isoformat() > pos["date"] or now.astimezone(ET).time() >= vps.TIME_EXIT:
+            why = "TIME"
+        else:
+            try:
+                day = day_slice(self.market.bars(pos["ticker"], now), now.date())
+                hit = vps.underlying_exit(pos, day)
+                if hit:
+                    why, under_px = hit
+            except Exception as exc:  # noqa: BLE001 - no bars: still check the option stop
+                log.warning("VP sweep paper: %s bars unavailable for exits (%s)", pos["ticker"], exc)
+            if why is None and bid <= pos["fill"] * (1 - vps.OPTION_STOP):
+                why = "OPTION_STOP"
+        if why is None:
+            return pos
+        if under_px is None:
+            try:
+                day = day_slice(self.market.bars(pos["ticker"], now), now.date())
+                under_px = float(day["close"].iloc[-1]) if not day.empty else None
+            except Exception:  # noqa: BLE001
+                under_px = None
+        fill = self.execution.paper_sell_option(pos["symbol"], bid, ask, self._option_bid_ask,
+                                                urgent=why in ("STOP", "OPTION_STOP"))
+        pnl = round((fill["price"] - pos["fill"]) * 100 * pos["qty"] - 2 * s.vps_fee * pos["qty"], 2)
+        pos.update(exit=fill["price"], exit_how=fill["how"], exit_reason=why, exit_ts=now.isoformat(timespec="seconds"),
+                   exit_date=now.date().isoformat(), pnl=pnl,
+                   ret_pct=round(100 * (fill["price"] / pos["fill"] - 1), 1),
+                   underlying_exit=under_px, r=vps.r_multiple(pos, under_px) if under_px else None)
+        history = self.ledger.get_kv("vps_paper_log") or []
+        self.ledger.set_kv("vps_paper_log", history + [dict(pos)])
+        total = round(sum(float(x.get("pnl") or 0) for x in history) + pnl, 2)
+        self.ledger.log("INFO", f"VP sweep paper: closed {pos['symbol']} ({why}, {fill['how']}) @ {fill['price']:.2f}, "
+                                f"P&L {pnl:+,.2f}, underlying {pos['r']}R")
+        self.notifier.send(
+            f"{'✅' if pnl >= 0 else '🔻'} PAPER VP sweep {pos['ticker']} closed ({why}) P&L {pnl:+,.2f}",
+            table([{"Option": pos["symbol"], "Entry": pos["fill"], "Exit": f"{fill['price']:.2f} ({fill['how']})",
+                    "P&L $": pnl, "Return on premium %": pos["ret_pct"], "Underlying R": pos["r"],
+                    "All VP sweep trades $": total}])
+            + "<p>Simulated only - no broker orders.</p>",
+            dedupe_key=f"vps_paper_close:{pos['ticker']}:{pos['entry_ts']}",
+        )
+        return None
+
     # ------------------------------------------------ VRZ universe scan (paper only)
     def vrz_paper_scan(self, now: datetime) -> None:
         """While first-candle is the strategy, run the VRZ universe scan and paper-trade its signals as stock
@@ -1486,10 +1721,20 @@ class TradingEngine:
             # score all tickers once; the base book opens now, news checks follow a few per cycle (the news API
             # allows 5 a minute and each LLM verdict takes ~10-15 s - a long step would delay exit management)
             rows = self._t20_evaluate(now)
-            opened = [x for r in rows if r.get("trade_base") for x in [self._t20_open(r, "base", now)] if x]
-            for r in rows:
-                if r.get("trade_base"):
-                    r["result_base"] = "opened" if any(x["ticker"] == r["ticker"] for x in opened) else "no legs/quotes"
+            if self.s.top20_broker:                     # real orders on the Alpaca paper account, no simulation
+                opened = []
+                for r in rows:
+                    if r.get("trade_base"):
+                        r["result_base"] = (self._t20_broker_open(r, "base", now) if self.s.top20_book == "base"
+                                            else "not traded (Alpaca trades the news book)")
+                    if self.s.top20_book == "base":
+                        r["news_pending"] = False       # the news book is not traded: no news calls
+            else:
+                opened = [x for r in rows if r.get("trade_base") for x in [self._t20_open(r, "base", now)] if x]
+                for r in rows:
+                    if r.get("trade_base"):
+                        r["result_base"] = ("opened" if any(x["ticker"] == r["ticker"] for x in opened)
+                                            else "no legs/quotes")
             day = {"date": d.isoformat(), "status": "NEWS", "ts": now.isoformat(timespec="seconds"), "rows": rows}
             self._t20_add(opened)
         elif day.get("status") == "NEWS":
@@ -1502,7 +1747,9 @@ class TradingEngine:
                     r["result_news"] = "news not checked in time"
                     continue
                 self._t20_news(r)
-                if r.get("trade_news"):
+                if r.get("trade_news") and self.s.top20_broker:
+                    r["result_news"] = self._t20_broker_open(r, "news", now)
+                elif r.get("trade_news"):
                     rec = self._t20_open(r, "news", now)
                     r["result_news"] = "opened" if rec else "no legs/quotes"
                     if rec:
@@ -1625,6 +1872,166 @@ class TradingEngine:
                 "or_lo": r["or_lo"], "votes": r["votes"], "news_llm": r.get("news_llm"), "net_gex": r.get("net_gex"),
                 "opened": now.isoformat(timespec="seconds"),
                 "net_in": round(-sum(x["q"] * x["entry"] for x in legs), 2)}
+
+    def _t20_broker_open(self, r: dict, bk: str, now: datetime) -> str:
+        """Top-20 trade on the Alpaca PAPER account: the long leg first, then the short leg sized to the longs
+        actually held (unpaired longs are sold back), booked as one ledger row (notes top20|...). Own sleeve: max
+        loss per trade top20_risk_pct of it, at most top20_max_open, one per ticker, reserve kept. Returns what
+        happened ("opened ..." or why not)."""
+        s, d = self.s, now.date()
+        if not (s.auto_trade and self.broker is not None and self.broker.is_paper):
+            return "skip: auto trade off or not the paper broker"
+        mine = [t for t in self.ledger.open_trades() if sl.sleeve_of(t) == sl.TOP20]
+        if len(mine) >= s.top20_max_open:
+            return f"skip: {len(mine)} Top-20 trades open"
+        if any(t["underlying"] == r["ticker"] for t in self.ledger.open_trades()):
+            return f"skip: the bot already holds {r['ticker']}"
+        if self.calendar.active_blackout(now):
+            return "skip: event blackout"
+        score = r["base"] if bk == "base" else r["news"]
+        try:
+            plan = t20.pick(self.market.chain(r["ticker"], d, max_dte=10), r["px"], score, r.get("net_gex"), d)
+        except Exception as exc:  # noqa: BLE001
+            return f"skip: chain ({exc})"[:120]
+        if plan is None:
+            return "skip: no legs"
+        long_sym, _, long_k = next(x for x in plan.legs if x[1] > 0)
+        short = next((x for x in plan.legs if x[1] < 0), None)
+        lb, la = self._option_bid_ask(long_sym)
+        sb, sa = self._option_bid_ask(short[0]) if short else (0.0, 0.0)
+        if not (lb > 0 and la >= lb) or (short and not (sb > 0 and sa >= sb)):
+            return "skip: no quotes"
+        if plan.kind == "credit":
+            width = abs(long_k - short[2])
+            loss, margin = (width - (sb - la)) * 100, width * 100
+        else:
+            loss = (la - (sb if short else 0.0)) * 100
+            margin = loss
+        if loss <= 0:
+            return "skip: quotes give no risk"
+        sleeve = self._sleeve(sl.TOP20)
+        n = sl.contracts(sleeve * s.top20_risk_pct, loss)
+        if n < 1:
+            return f"skip: max loss {loss:,.0f} > budget {sleeve * s.top20_risk_pct:,.0f}"
+        try:
+            room = reserve_room(s, self.broker.account().equity, self.broker.positions())
+        except Exception as exc:  # noqa: BLE001 - cannot verify the reserve: do not trade
+            self._error("Top-20 reserve check failed", exc)
+            return "skip: reserve check failed"
+        if margin * n > room:
+            return f"skip: reserve room {room:,.0f}"
+        news = self._news_block()
+        if news:
+            return f"skip: news ({news})"[:120]
+        lf = self.execution.buy_option(long_sym, n, lb, la, requote=self._option_bid_ask, max_chase_pct=0.10,
+                                       chase_rounds=3)
+        if not lf.filled:
+            self._error(f"Top-20 long leg {long_sym} did not fill", RuntimeError("no fill"))
+            return "skip: long leg did not fill"
+        qty, sf = int(lf.qty), None
+        if short:
+            held = {x.symbol: x.qty for x in self.broker.positions()}.get(long_sym, 0)
+            k = int(min(lf.qty, held))
+            q2 = self._option_bid_ask(short[0])
+            sf = self.execution.sell_option(short[0], k, q2[0], q2[1], urgent=False) if k > 0 else None
+            sold = int(sf.qty) if sf else 0
+            if sold < lf.qty:                                   # never leave a long leg without its short
+                bq = self._option_bid_ask(long_sym)
+                self.execution.sell_option(long_sym, lf.qty - sold, bq[0], bq[1], urgent=True)
+                self._error(f"Top-20 short leg {short[0]}: {sold} of {lf.qty:g} sold",
+                            RuntimeError("the unpaired long legs were sold back"))
+            if sold <= 0:
+                return "skip: short leg did not fill"
+            qty = sold
+        net = round(lf.avg_price - (sf.avg_price if sf else 0.0), 2)   # paid per spread; negative = credit
+        self.ledger.open_trade(
+            trade_date=d.isoformat(), broker=self.broker.name, underlying=r["ticker"], symbol=long_sym,
+            asset_class="option", direction="bull" if score > 0 else "bear", qty=qty, entry_price=net,
+            signal_score=score, entry_order_id=(sf or lf).order_ids[-1],
+            notes=(f"{sl.TOP20_TAG}|book={bk}|kind={plan.kind}|short={short[0] if short else ''}"
+                   f"|long_k={long_k:g}|short_k={short[2] if short else ''}|or_hi={r['or_hi']}|or_lo={r['or_lo']}"
+                   f"|exp={plan.expiry.isoformat()}|long_px={lf.avg_price:g}|short_px={sf.avg_price if sf else ''}"),
+        )
+        what = {"long": "long option", "debit": "debit spread", "credit": "credit spread"}[plan.kind]
+        legs = f"+{long_sym}" + (f" / -{short[0]}" if short else "")
+        self.notifier.send(
+            f"🚀 OPENED {r['ticker']} {what} x{qty} @ {abs(net):.2f} {'credit' if net < 0 else 'debit'} "
+            f"(Top-20 {bk}, paper account)",
+            table([{"Ticker": r["ticker"], "Side": "bull" if score > 0 else "bear", "Score": score, "Legs": legs,
+                    "Qty": qty, "Net": net, "Max loss $": round(loss * qty), "Sleeve": round(sleeve),
+                    "Broker": f"{self.broker.name} (paper)"}])
+            + f"<p>Exits: a close back through the opening range ({r['or_lo']} - {r['or_hi']}) after 10:00, "
+              f"else {t20.EXIT_AT:%H:%M}.</p>",
+        )
+        return f"opened {what} x{qty}"
+
+    def _t20_broker_manage(self, t: dict, now: datetime, br, ex, force_reason: str | None) -> None:
+        f = _note_fields(t.get("notes"))
+        reason = force_reason
+        if reason is None:
+            if t["trade_date"] < now.date().isoformat() or now.astimezone(ET).time() >= t20.EXIT_AT:
+                reason = "TIME_EXIT"
+            else:
+                try:
+                    b = day_slice(self.market.bars(t["underlying"], now), now.date())
+                except Exception:  # noqa: BLE001 - try next cycle
+                    return
+                after = b[b.index >= datetime.combine(now.date(), dtime(10, 0), ET)]
+                if len(after) and t20.stop_hit(t["direction"] == "bull", float(after["close"].iloc[-1]),
+                                               float(f["or_hi"]), float(f["or_lo"])):
+                    reason = "STOP_LOSS"
+        if reason is None:
+            return
+        q, short = float(t["qty"]), f.get("short") or None
+        bf = None
+        if short:                                               # buy back the short leg first: it must complete
+            sb, sa = self._option_bid_ask(short)
+            bf = ex.buy_to_close(short, q, sb, sa, requote=self._option_bid_ask)
+            if bf.qty < q:
+                self._error(f"Top-20 buy-back {short}: {bf.qty:g} of {q:g}", RuntimeError("will retry next cycle"))
+                return
+        lb, la = self._option_bid_ask(t["symbol"])
+        held = {x.symbol: x.qty for x in br.positions()}.get(t["symbol"], 0)
+        lf = ex.sell_option(t["symbol"], min(q, held), lb, la, urgent=reason == "STOP_LOSS") if held > 0 else None
+        if not short and (lf is None or lf.qty < q):
+            if lf is not None and lf.qty > 0:
+                self.ledger.update_trade(t["id"], qty=q - lf.qty, realized_pnl=round(
+                    float(t.get("realized_pnl") or 0) + (lf.avg_price - float(t["entry_price"])) * lf.qty * 100, 2))
+            self._error(f"Top-20 exit {t['symbol']} ({reason}): {lf.qty if lf else 0:g} of {q:g} sold",
+                        RuntimeError("will retry next cycle"))
+            return
+        value = round(((lf.avg_price * lf.qty / q) if lf and lf.qty else 0.0) - (bf.avg_price if bf else 0.0), 2)
+        pnl = self.ledger.close_trade(t["id"], value, reason, 100.0)
+        self.ledger.update_trade(t["id"], exit_order_ids=(bf.order_ids if bf else []) + (lf.order_ids if lf else []))
+        self._trade_closed_email(t, value, reason, pnl)
+
+    def _t20_reconcile(self, t: dict, broker, positions: dict) -> None:
+        """Long leg held: fine (alert if a spread's short leg is gone). Long leg gone: alert if the short is still
+        there (naked), else book the outside closing fills."""
+        f = _note_fields(t.get("notes"))
+        short = f.get("short") or None
+        if t["symbol"] in positions:
+            if short and short not in positions:
+                self._error(f"Top-20 {t['underlying']}: short leg {short} is gone but the long leg is held",
+                            RuntimeError("check the paper account"))
+            return
+        if short and short in positions:
+            self._error(f"Top-20 {t['underlying']}: long leg {t['symbol']} is gone - the short {short} is naked",
+                        RuntimeError("check the paper account now"))
+            return
+        opened = datetime.fromisoformat(t["opened_at"])
+        try:
+            lf = broker.closing_fill(t["symbol"], "sell", opened)
+            bf = broker.closing_fill(short, "buy", opened) if short else None
+        except Exception:  # noqa: BLE001
+            lf = bf = None
+        if lf is None or not lf.filled_avg_price:
+            self._error(f"Top-20 {t['symbol']} is gone at the broker with no closing fill found",
+                        RuntimeError("left open - check the paper account"))
+            return
+        value = round(lf.filled_avg_price - (bf.filled_avg_price if bf and bf.filled_avg_price else 0.0), 2)
+        pnl = self.ledger.close_trade(t["id"], value, "CLOSED_AT_BROKER (outside order)", 100.0)
+        self._trade_closed_email(t, value, "CLOSED_AT_BROKER (outside order)", pnl)
 
     def _t20_manage(self, rec: dict, now: datetime) -> bool:
         """True when the trade closed this cycle (stop on the opening range, else 15:45; a day-old trade closes now)."""
@@ -1985,10 +2392,16 @@ class TradingEngine:
         if self.calendar.active_blackout(now):
             return False
         bid, ask = self._option_bid_ask(idea.contract)
-        qty = 1 if stock else int(s.gex_broker_qty)
-        if stock and ask * 100 > s.gex_broker_stock_max_premium:
-            self.ledger.log("INFO", f"GEX stock broker skip {idea.contract}: 1 contract {ask * 100:,.0f} > "
-                                    f"{s.gex_broker_stock_max_premium:,.0f} (gex_broker_stock_max_premium)")
+        # own sleeve: premium (= max loss) per trade gex_broker_risk_pct of it; stocks also <= the premium cap
+        sleeve = self._sleeve(sl.GEX_STOCK if stock else sl.GEX_INDEX)
+        budget = sleeve * s.gex_broker_risk_pct
+        if stock:
+            budget = min(budget, s.gex_broker_stock_max_premium)
+        qty = sl.contracts(budget, ask * 100)
+        if qty < 1:
+            self.ledger.log("INFO", f"GEX {'stock ' if stock else ''}broker skip {idea.contract}: 1 contract "
+                                    f"{ask * 100:,.0f} > budget {budget:,.0f} ({s.gex_broker_risk_pct:.0%} of the "
+                                    f"{sleeve:,.0f} sleeve)")
             return False
         try:
             if live:
@@ -2011,8 +2424,7 @@ class TradingEngine:
         if not self.ledger.alert_once(f"gex_broker:{d.isoformat()}:{idea.ticker}"):
             return False
         # Chase a market that runs away, but never past the premium cap or the reserve room.
-        budget = min(room, s.gex_broker_stock_max_premium) if stock else room
-        chase = max(0.0, min(s.gex_broker_chase_pct, budget / (ask * 100 * qty) - 1))
+        chase = max(0.0, min(s.gex_broker_chase_pct, min(room, budget) / (ask * 100 * qty) - 1))
         fill = self._exec_for(br).buy_option(idea.contract, qty, bid, ask, requote=self._option_bid_ask,
                                              max_chase_pct=chase, chase_rounds=s.gex_broker_chase_rounds)
         if not fill.filled:
@@ -2132,8 +2544,7 @@ class TradingEngine:
             return False
         sq, lq = self._option_bid_ask(sp.short), self._option_bid_ask(sp.long)
         credit = cs.est_credit(sq, lq)
-        mine = [t for t in self.ledger.trades(limit=5000) if cs.is_cs(t)]
-        sleeve = s.cs_capital + sum(float(t["realized_pnl"] or 0) for t in mine if t["status"] == "CLOSED")
+        sleeve = self._sleeve(sl.CS)
         n = cs.qty(sleeve, s.cs_risk_pct, sp.width, credit, s.cs_max_qty)
         entry.update(short=sp.short, long=sp.long, est_credit=credit, qty=n)
         if credit < s.cs_min_credit or n < 1:
@@ -2221,8 +2632,7 @@ class TradingEngine:
             return False
         sq, lq = self._option_bid_ask(sp.short), self._option_bid_ask(sp.long)
         credit = cs.est_credit(sq, lq)
-        mine = [t for t in self.ledger.trades(limit=5000) if cs.is_cs(t)]
-        sleeve = s.cs_capital + sum(float(t["realized_pnl"] or 0) for t in mine if t["status"] == "CLOSED")
+        sleeve = self._sleeve(sl.CS)
         n = cs.qty(sleeve, s.cs_risk_pct, sp.width, credit, s.cs_late_qty)
         entry.update(short=sp.short, long=sp.long, est_credit=credit, qty=n)
         if credit < s.cs_min_credit or n < 1:
@@ -2633,6 +3043,16 @@ Plain text, no markdown, no preamble.
 
 def _is_vol(t: dict) -> bool:
     return (t.get("notes") or "").startswith(VOL_TAG)
+
+
+def _note_fields(notes: str | None) -> dict:
+    """key=value parts of a ledger row's notes (tag|k=v|k=v)."""
+    return dict(p.split("=", 1) for p in (notes or "").split("|")[1:] if "=" in p)
+
+
+def _own_limits(t: dict) -> bool:
+    """Slices with their own limits and sleeves: left out of the main engine's trade / open-position counts."""
+    return _is_vol(t) or _is_gex_stock(t) or cs.is_cs(t) or sl.sleeve_of(t) in (sl.VPS, sl.TOP20)
 
 
 def _is_gex_stock(t: dict) -> bool:

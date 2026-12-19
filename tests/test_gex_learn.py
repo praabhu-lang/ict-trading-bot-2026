@@ -219,7 +219,7 @@ def test_gex_broker_sends_only_the_confirmed_spy_qqq_put_slice_and_exits_on_the_
 
     engine.gex_ideas(at(12, 0), scan=True)
     t = ledger.open_trades()[0]
-    assert t["symbol"] == o.symbol and t["notes"].startswith("gex_idea|") and t["qty"] == 1
+    assert t["symbol"] == o.symbol and t["notes"].startswith("gex_idea|") and t["qty"] == 2   # 3% of the $10k sleeve / $150
     assert t["direction"] == "bear" and t["underlying_stop"] == 99.25 and t["underlying_target"] == 98.0
     assert [x["side"] for x in broker.submitted] == ["buy"]
     engine.gex_ideas(at(12, 5), scan=True)                           # one broker trade per ticker per day
@@ -367,7 +367,7 @@ def test_gex_broker_stocks_sends_single_stock_flip_rejection_puts_only(ledger, m
     monkeypatch.setattr(gp, "analyse", lambda m, n, t, now: {"idea": idea, "profile": p} if t == "NVDA" else {})
     engine.gex_ideas(at(10, 30), scan=True)
     t = ledger.open_trades()[0]
-    assert t["underlying"] == "NVDA" and t["symbol"] == o.symbol and t["qty"] == 1
+    assert t["underlying"] == "NVDA" and t["symbol"] == o.symbol and t["qty"] == 2   # $300 budget / $150
     assert t["notes"].startswith("gex_idea|Rejected at gamma flip") and t["underlying_stop"] == 99.25
 
     monkeypatch.setattr(ledger, "alert_once", lambda key: True)       # premium cap: 1 contract above it is skipped
